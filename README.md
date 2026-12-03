@@ -85,8 +85,14 @@ an explanation of its part. In short:
 
 ## Licence
 
-*(to be decided)*
+[GPL-3.0-or-later](COPYING) WITH [Modding Exception AND GPL-3.0 Linking Exception (with Corresponding Source)](EXCEPTIONS),
+the same licence as CommonLibSF, which the mod links.
 
-The mod links CommonLibSF. Under CommonLibSF's licence (GPL-3.0-or-later with a modding exception and
-a linking exception), anyone who distributes the compiled mod must also make its source available
-under the same licence. Starfield and SFSE are covered by the modding exception.
+Specifically, the **Modded Code** is Starfield (and its variants), and the **Modding Libraries** include
+[SFSE](https://github.com/ianpatt/sfse), the Address Library for SFSE Plugins and SFSE Menu Framework.
+
+In short: you may use, change and share this mod. If you distribute a build of it, or of a mod that
+includes its code, you must also make that source available under this same licence.
+
+The SFSE-MCP SDK it builds against is MIT-licensed; the game's UI font is never included (it is converted
+from the player's own copy at run time).

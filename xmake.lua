@@ -26,7 +26,7 @@ local version = "0.1.0"
 
 set_project(name)
 set_version(version)
-set_license("GPL-3.0-or-later")
+set_license("GPL-3.0-or-later")  -- with the modding and linking exceptions: see COPYING and EXCEPTIONS
 set_languages("c++23")
 set_encodings("utf-8")
 set_warnings("allextra")

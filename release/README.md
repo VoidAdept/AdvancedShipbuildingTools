@@ -40,3 +40,8 @@ In the ship builder, select a part: the rings and the axis panel appear.
 
 `SFSE/Plugins/AdvancedShipbuildingTools.ini`, also editable in game. `bDiagnostics=1` under `[Debug]`
 writes a detailed log for bug reports.
+
+## Licence
+
+GPL-3.0-or-later with the modding and linking exceptions, the same licence as CommonLibSF. The source
+code is published on GitHub: https://github.com/VoidAdept/AdvancedShipbuildingTools
