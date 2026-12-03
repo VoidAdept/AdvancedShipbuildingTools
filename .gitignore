@@ -1,0 +1,25 @@
+# build output
+/build/
+/dist/
+/.xmake/
+/vsxmake*/
+/lib/
+*.pdb
+*.ilk
+*.obj
+
+# release packaging output
+/release/Advanced Shipbuilding Tools/
+/release/*.zip
+
+# local build helpers (machine-specific paths)
+/build.cmd
+/watch-build.cmd
+/build.request
+/build.log
+/build.done
+
+# editors
+.vs/
+.vscode/
+*.user
