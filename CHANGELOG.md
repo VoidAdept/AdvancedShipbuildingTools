@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1
+
+- New key (H by default, changeable in the settings) shows or hides the rotation and offset controls:
+  the rings, the shift arrows and the axis and position windows.
+- Smoother builder: the once-a-second upkeep (re-reading parts, the snap graph, the ship model) is spread
+  over several frames instead of one, so it no longer causes a regular hitch.
+- Faster builder start: the builder's part table is no longer searched for while the snap patches can
+  find it for free (the search cost about 125 ms each time, up to eight times), the second start-up scan
+  only runs when the first one missed something, and a research search that could freeze the game for 3
+  seconds with diagnostics on now only runs from the debug dump key.
+- The selection research code no longer compares memory every 50 ms outside diagnostics.
+- With diagnostics on, the log gets a timing summary every 10 seconds (game and render threads).
+
 ## 0.1.0 (first release)
 
 - Turn any ship part on any axis, in steps from 1° to 90°. Use the rings on the part or the axis

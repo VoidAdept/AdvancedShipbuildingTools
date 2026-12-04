@@ -855,6 +855,7 @@ namespace sac
 		_moveTrack.clear();
 		snap::ForgetBuilderObject();
 		_snapModuleTries = 0;
+		_upkeepPhase = 0;
 		_snapModuleScanMs = 0;
 		_activeNodes.clear();
 		_handleForm.clear();
@@ -949,20 +950,49 @@ namespace sac
 		}
 
 		const auto& settings = Settings::Get();
+		// With diagnostics on, every stage below is timed and a summary is logged every 10 s.
+		core::Profiler* const prof = settings.diagnostics ? &_prof : nullptr;
+		{
+			core::Profiler::Timer tickTimer(prof, "tick");
+			TickBuilder(settings, prof);
+		}
+		if (prof) {
+			prof->Frame();
+			if (NowMs() - _profReportMs > 10000) {
+				_profReportMs = NowMs();
+				REX::INFO("{}", prof->Report("Perf, game thread, ms"));
+			}
+		}
+	}
+
+	// The builder-open part of Tick, timed stage by stage when a_prof is set.
+	//
+	// The heavier upkeep (re-reading the parts, the snap graph, the ship model...) runs about once a
+	// second. It is split into phases run on successive frames, so its cost is spread over several frames
+	// instead of landing on one (a visible hitch).
+	void Runtime::TickBuilder(const Settings& settings, core::Profiler* a_prof)
+	{
+		using Timer = core::Profiler::Timer;
 		if (!_autoScanned && NowMs() - _openedAtMs > 1500) {
 			_autoScanned = true;
+			Timer t(a_prof, "first scan");
 			ScanCameras();
 			ScanBuilder(false);
 		}
 		// one fuller scan per session once the builder has settled (parts loaded)
 		if (!_autoDumped && NowMs() - _openedAtMs > 6000) {
 			_autoDumped = true;
+			Timer t(a_prof, "second scan");
 			// detailed logging only for diagnostics; a deep scan whenever the camera is still missing
 			ScanBuilder(settings.diagnostics, _cameras.empty());
 		}
 
-		// Parts come and go while building; re-reading the working cells is cheap, so keep the list fresh.
-		if (NowMs() - _lastPartsMs > 1000) {
+		// Parts come and go while building; re-read the working cells about once a second (not on a frame
+		// where an upkeep phase runs).
+		bool busyFrame = false;
+		if (_upkeepPhase == 0 && NowMs() - _lastPartsMs > 1000) {
+			Timer t(a_prof, "collect parts");
+			busyFrame = true;
 			if (!_workCells.empty()) {
 				CollectCellParts(false);
 			} else if (_sceneRoot) {
@@ -974,12 +1004,14 @@ namespace sac
 		// loads both delay the working cell; a scan costs about 20 ms)
 		if (_autoDumped && _workCells.empty() && NowMs() - _lastCellScanMs > 5000) {
 			++_cellRetries;
+			Timer t(a_prof, "cell rescan");
 			ScanBuilder(false);
 		}
 
 		// No camera, no picking or rings: keep looking (deep scans, a short hitch each, every 4 s).
 		if (_autoDumped && _cameras.empty() && _cameraRetries < 8 && NowMs() - _lastCellScanMs > 4000) {
 			++_cameraRetries;
+			Timer t(a_prof, "camera rescan");
 			ScanCameras();
 			ScanBuilder(false, true);
 			if (_cameras.empty()) {
@@ -987,41 +1019,77 @@ namespace sac
 			}
 		}
 
-		if (NowMs() - _lastGraphMs > 1000 && !_candidates.empty()) {
+		// The once-a-second upkeep, one phase per frame.
+		if (_upkeepPhase == 0 && !busyFrame && NowMs() - _lastGraphMs > 1000 && !_candidates.empty()) {
 			_lastGraphMs = NowMs();
-			// where each turned module (and everything following one) is now, to keep it there if a
-			// hinge changes under it
-			const auto before = TurnedPlacements();
-			if (!_snapModules) {
-				// the builder object the game's own validation search ran with, else a search of the menu
-				std::uintptr_t y = 0;
-				if (const auto obj = snap::BuilderObject(); obj && rtti::SafeReadPtr(obj + 0x98, y) && LooksLikeSnapModules(y)) {
-					_snapModules = y;
-					REX::INFO("Builder part table found from the builder's validation search ({:X})", y);
-				} else if (_snapModuleTries < 8 && NowMs() - _snapModuleScanMs > 4000) {
-					FindSnapModules();
+			_upkeepPhase = 1;
+		}
+		switch (_upkeepPhase) {
+		case 1:
+			{
+				// Phase 1: the builder's part table, which nodes are in use, and the tree of parts. Where each
+				// turned module (and everything following one) is now is recorded first, to keep it there if a
+				// hinge changes under it.
+				Timer      t(a_prof, "upkeep 1 graph");
+				const auto before = TurnedPlacements();
+				if (!_snapModules) {
+					// the builder object the game's own validation search ran with (the snap patches see it as
+					// soon as a part is moved); without the snap patches, a search of the menu (a short hitch
+					// each, so only a few tries)
+					std::uintptr_t y = 0;
+					if (const auto obj = snap::BuilderObject(); obj && rtti::SafeReadPtr(obj + 0x98, y) && LooksLikeSnapModules(y)) {
+						_snapModules = y;
+						REX::INFO("Builder part table found from the builder's validation search ({:X})", y);
+					} else if (!snap::Installed() && _snapModuleTries < 3 && NowMs() - _snapModuleScanMs > 4000) {
+						FindSnapModules();
+					}
 				}
+				ReadActiveNodes();
+				BuildSnapGraph();
+				const bool restored = RestoreShifts();
+				if (KeepTurnedInPlace(before) || restored) {
+					Solve();
+				}
+				_upkeepPhase = 2;
+				break;
 			}
-			ReadActiveNodes();
-			BuildSnapGraph();
-			const bool restored = RestoreShifts();
-			if (KeepTurnedInPlace(before) || restored) {
-				Solve();
+		case 2:
+			{
+				// Phase 2: parts placed onto turned parts since last time.
+				Timer t(a_prof, "upkeep 2 attach");
+				if (snap::Installed() && settings.diagnostics) {
+					snap::ReportCounters();
+				}
+				TrackMoves();
+				if (AdoptLateAttachments()) {
+					Solve();
+				}
+				_upkeepPhase = 3;
+				break;
 			}
-			SyncCoSave("tick");
-			if (snap::Installed() && settings.diagnostics) {
-				snap::ReportCounters();
+		case 3:
+			{
+				// Phase 3: the ship model (parts, pieces, nodes).
+				Timer t(a_prof, "upkeep 3 model");
+				BuildModel();
+				_upkeepPhase = 4;
+				break;
 			}
-			TrackMoves();
-			if (AdoptLateAttachments()) {
-				Solve();
+		case 4:
+			{
+				// Phase 4: names for new parts, and model heights after snaps.
+				Timer t(a_prof, "upkeep 4 names");
+				RefreshModuleNames();
+				KeepModelsAtHeight();
+				if (settings.diagnostics) {
+					CheckModel();
+				}
+				_upkeepPhase = 0;
+				break;
 			}
-			BuildModel();
-			RefreshModuleNames();
-			KeepModelsAtHeight();
-			if (settings.diagnostics) {
-				CheckModel();
-			}
+		default:
+			_upkeepPhase = 0;
+			break;
 		}
 		if (settings.diagnostics && NowMs() - _entryWatchMs > 250) {
 			_entryWatchMs = NowMs();
@@ -1030,19 +1098,38 @@ namespace sac
 
 		// changes reach the per-save store soon after they are made (refs may be gone once the builder closes)
 		if (_shipResolved && NowMs() - _lastSyncMs > 300) {
+			Timer t(a_prof, "save sync");
 			SyncCoSave("tick");
 			UpdateNodeUse();
 			DumpMarkers();
 		}
 
-		ProcessCommands();
-		RefreshCamera();
-		ReadBuilderMode();
-		FollowBuilderSelection();
-		WatchSelection();
-		MaintainRotations();
-		RefreshTarget();
-		Publish();
+		{
+			Timer t(a_prof, "commands");
+			ProcessCommands();
+		}
+		{
+			Timer t(a_prof, "camera+mode");
+			RefreshCamera();
+			ReadBuilderMode();
+		}
+		{
+			Timer t(a_prof, "selection");
+			FollowBuilderSelection();
+			WatchSelection();
+		}
+		{
+			Timer t(a_prof, "maintain turns");
+			MaintainRotations();
+		}
+		{
+			Timer t(a_prof, "target");
+			RefreshTarget();
+		}
+		{
+			Timer t(a_prof, "publish");
+			Publish();
+		}
 	}
 
 	// Carries out what the player asked for in the overlay since the last frame. Each command type is
@@ -1230,6 +1317,9 @@ namespace sac
 			// Debug key: write the full scan and the ship model to the log.
 			case CommandType::kDump:
 				ScanBuilder(true);
+				if (!_workCells.empty()) {
+					FindEditorModel();  // research search: freezes the game for up to 3 s, so only on request
+				}
 				BuildModel();
 				DumpModel("dump key");
 				break;
@@ -1436,9 +1526,6 @@ namespace sac
 			result.objects.size(), cells.size(), _workCells.size(), _candidates.size(), _cameras.size(), result.elapsedMs,
 			result.truncated ? " (truncated)" : ""));
 
-		if (a_verbose && !_workCells.empty() && Settings::Get().diagnostics) {
-			FindEditorModel();
-		}
 		if (a_verbose) {
 			for (std::size_t i = 0; i < _cameras.size(); ++i) {
 				REX::INFO("camera #{} {:X} {} via {}", i, _cameras[i].address,
@@ -3129,6 +3216,16 @@ namespace sac
 
 		// Hover learning: which field holds the module under the cursor at the moment of a click?
 		if (!_hoverSlot && !_selectionSlot && _lastPick) {
+			// what the watched blocks hold now (the cursor is still over the clicked part); with diagnostics on,
+			// WatchSelection keeps these copies current itself
+			if (!Settings::Get().diagnostics) {
+				for (auto& b : _watch) {
+					b.prev.assign(b.size / 8, 0);
+					if (!rtti::SafeCopy(b.address, b.prev.data(), b.size)) {
+						b.prev.clear();
+					}
+				}
+			}
 			for (const auto& b : _watch) {
 				for (std::size_t i = 0; i < b.prev.size(); ++i) {
 					const auto v = b.prev[i];
@@ -3279,6 +3376,12 @@ namespace sac
 			return;
 		}
 
+		// The comparisons below only feed the research into the builder's selection field (adopting it is
+		// switched off, see ConsiderSlot), so they run only with diagnostics on, and only until the hover
+		// field has been learned. The hover learning itself copies the blocks at each click (OnClick).
+		if (!Settings::Get().diagnostics || _hoverSlot) {
+			return;
+		}
 		if (_watch.empty() || NowMs() - _lastWatchMs < 50) {
 			return;
 		}

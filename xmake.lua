@@ -22,7 +22,7 @@ end)
 
 local name = "Advanced Shipbuilding Tools"
 local dll = "AdvancedShipbuildingTools"
-local version = "0.1.0"
+local version = "0.1.1"
 
 set_project(name)
 set_version(version)

@@ -100,6 +100,7 @@ namespace sac
 		uiScale = ReadFloat(ini, "UI", "fUIScale", d.uiScale);
 		showExperimental = ReadBool(ini, "UI", "bShowExperimental", d.showExperimental);
 		showShiftArrows = ReadBool(ini, "UI", "bShowShiftArrows", d.showShiftArrows);
+		keyToggleControls = ReadInt(ini, "UI", "iToggleControlsKey", d.keyToggleControls);
 		shiftStep = ReadFloat(ini, "UI", "fShiftStep", d.shiftStep);
 		showPivotMarker = ReadBool(ini, "UI", "bShowPivotMarker", d.showPivotMarker);
 		showNodeArrows = ReadBool(ini, "UI", "bShowNodeArrows", d.showNodeArrows);
@@ -160,6 +161,7 @@ namespace sac
 		Write(ini, "UI", "fUIScale", std::format("{:.2f}", uiScale));
 		Write(ini, "UI", "bShowExperimental", showExperimental ? "1" : "0");
 		Write(ini, "UI", "bShowShiftArrows", showShiftArrows ? "1" : "0");
+		Write(ini, "UI", "iToggleControlsKey", std::to_string(keyToggleControls));
 		Write(ini, "UI", "fShiftStep", std::format("{:.2f}", shiftStep));
 		Write(ini, "UI", "bShowPivotMarker", showPivotMarker ? "1" : "0");
 		Write(ini, "UI", "bShowNodeArrows", showNodeArrows ? "1" : "0");
@@ -205,6 +207,9 @@ namespace sac
 			stepDegrees = 5;
 		}
 		ringScale = std::clamp(ringScale, 0.3f, 4.0f);
+		if (keyToggleControls < 0 || keyToggleControls > 254) {
+			keyToggleControls = 0x48;
+		}
 		ringThickness = std::clamp(ringThickness, 1.0f, 10.0f);
 		panelX = std::clamp(panelX, 0.0f, 1.0f);
 		panelY = std::clamp(panelY, 0.0f, 1.0f);

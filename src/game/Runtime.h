@@ -14,11 +14,14 @@
 #include "core/Camera.h"
 #include "core/Math.h"
 #include "core/Panel.h"
+#include "core/Profiler.h"
 #include "game/CoSave.h"
 #include "game/ShipModel.h"
 
 namespace sac
 {
+	struct Settings;
+
 	// How a turn is written to the game (debug setting; the default writes both).
 	enum class ApplyMode : std::uint8_t
 	{
@@ -278,6 +281,7 @@ namespace sac
 		void ProcessMenuEvents();
 		void HandleBuilderOpened(const std::string& a_menu);
 		void HandleBuilderClosed(const std::string& a_menu);
+		void TickBuilder(const Settings& a_settings, core::Profiler* a_prof);
 		void ProcessCommands();
 		void RefreshCamera();
 		void RefreshTarget();
@@ -383,6 +387,9 @@ namespace sac
 		bool                                         _solveDirty{ false };
 		std::uint64_t                                _graphSignature{ 0 };
 		std::uint64_t                                _lastGraphMs{ 0 };
+		int                                          _upkeepPhase{ 0 };  // which phase of the once-a-second upkeep runs next (0: none)
+		core::Profiler                               _prof;               // stage timings (diagnostics)
+		std::uint64_t                                _profReportMs{ 0 };
 		std::unordered_map<std::uint32_t, int>       _cockpitScore;  // by module root form ID
 		bool                                         _graphReported{ false };
 		bool                                         _hadModules{ false };

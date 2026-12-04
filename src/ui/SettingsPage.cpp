@@ -10,9 +10,85 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <format>
+#include <string>
 
 namespace sac::ui
 {
+	namespace
+	{
+		// A key's name as Windows spells it for this keyboard layout ("H", "F7", "Num 5"...).
+		std::string KeyName(int a_vk)
+		{
+			if (a_vk <= 0) {
+				return "None";
+			}
+			auto scan = ::MapVirtualKeyW(static_cast<UINT>(a_vk), MAPVK_VK_TO_VSC);
+			// keys whose scan code needs the "extended" bit to be named correctly
+			switch (a_vk) {
+			case VK_INSERT: case VK_DELETE: case VK_HOME: case VK_END: case VK_PRIOR: case VK_NEXT:
+			case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: case VK_DIVIDE: case VK_RCONTROL: case VK_RMENU:
+				scan |= 0x100;
+				break;
+			default:
+				break;
+			}
+			wchar_t name[64]{};
+			if (scan && ::GetKeyNameTextW(static_cast<LONG>(scan << 16), name, 64) > 0) {
+				char out[128]{};
+				::WideCharToMultiByte(CP_UTF8, 0, name, -1, out, sizeof(out), nullptr, nullptr);
+				return out;
+			}
+			return std::format("Key {}", a_vk);
+		}
+
+		// Shows a key setting as a button. Clicked, it waits for the next key pressed (Esc cancels) and
+		// stores that key. Mouse buttons are not offered.
+		void KeyBinding(const char* a_label, int& a_vk, int a_default)
+		{
+			static const char* s_waitingFor = nullptr;  // the label of the setting waiting for a key
+			static bool        s_wasDown[256]{};
+			const bool         waiting = s_waitingFor == a_label;
+			ImGuiMCP::PushID(a_label);
+			const std::string text = waiting ? std::string("Press a key... (Esc cancels)") : KeyName(a_vk);
+			if (ImGuiMCP::Button(text.c_str(), ImGuiMCP::ImVec2(220.0f, 0.0f)) && !waiting) {
+				s_waitingFor = a_label;
+				for (int vk = 0; vk < 256; ++vk) {
+					s_wasDown[vk] = (::GetAsyncKeyState(vk) & 0x8000) != 0;  // keys already held do not count
+				}
+			}
+			ImGuiMCP::SameLine();
+			ImGuiMCP::Text("%s", a_label);
+			ImGuiMCP::SameLine();
+			if (ImGuiMCP::SmallButton("Default")) {
+				a_vk = a_default;
+				s_waitingFor = nullptr;
+			}
+			ImGuiMCP::SameLine();
+			if (ImGuiMCP::SmallButton("None")) {
+				a_vk = 0;
+				s_waitingFor = nullptr;
+			}
+			if (waiting) {
+				for (int vk = 0x08; vk < 256; ++vk) {
+					const bool down = (::GetAsyncKeyState(vk) & 0x8000) != 0;
+					const bool pressed = down && !s_wasDown[vk];
+					s_wasDown[vk] = down;
+					// generic Shift / Ctrl / Alt also report as left/right keys: take the specific ones
+					if (!pressed || vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) {
+						continue;
+					}
+					if (vk != VK_ESCAPE) {
+						a_vk = vk;
+					}
+					s_waitingFor = nullptr;
+					break;
+				}
+			}
+			ImGuiMCP::PopID();
+		}
+	}
+
 	// Page shown under "Advanced Shipbuilding Tools" in SFSE Menu Framework's Mod Control Panel.
 	void __stdcall DrawSettingsPage()
 	{
@@ -49,6 +125,7 @@ namespace sac::ui
 		ImGuiMCP::SeparatorText("Display");
 		ImGuiMCP::Checkbox("Show rotation rings", &s.showRings);
 		ImGuiMCP::Checkbox("Show value panel", &s.showPanel);
+		KeyBinding("Key: show / hide the rotation and offset controls", s.keyToggleControls, 0x48);
 		ImGuiMCP::Checkbox("Show the pivot point of the selected part", &s.showPivotMarker);
 		ImGuiMCP::Checkbox("Show arrows on the selected part's attachment nodes", &s.showNodeArrows);
 		ImGuiMCP::Checkbox("Right-click lists the parts under the cursor (pick one to control it)", &s.pickList);

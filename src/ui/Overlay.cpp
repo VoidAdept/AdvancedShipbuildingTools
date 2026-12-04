@@ -19,6 +19,7 @@
 //   Positions and hit-testing live in core/Panel.cpp and core/Gizmo.cpp (pure code, unit-tested); this
 //   file only draws what they lay out. Sizes are designed at 1080p and scale with the screen.
 #include "ui/Overlay.h"
+#include "core/Profiler.h"
 
 #include <cfloat>
 
@@ -67,6 +68,7 @@ namespace sac::ui
 			std::uint32_t sentForm{ 0 };
 			ArrowDrag  arrowDrag;
 			int        hiddenByKey{ 0 };     // a builder sub-screen opened with this key (add part, colour, flight check)
+			bool       controlsHidden{ false };  // the player hid the rotation and offset controls (toggle key)
 			int        nodeIndex{ 0 };       // the node picked in the node window
 			std::uint32_t nodeForm{ 0 };     // ... of this part
 			bool       sentNodeValid{ false };  // last node turn sent, shown until the game has it
@@ -832,6 +834,12 @@ namespace sac::ui
 			if (KeyPressed(VK_ESCAPE)) {
 				g_state.hiddenByKey = 0;
 			}
+			// The player's own key: show / hide the rotation and offset controls (until pressed again).
+			// (Not in the middle of a drag: the drag's mouse release must still reach the mod.)
+			if (KeyPressed(k.keyToggleControls) && !a_snap.otherMenuOpen && !g_state.hiddenByKey && !g_state.drag.Active() &&
+				!g_state.arrowDrag.Active()) {
+				g_state.controlsHidden = !g_state.controlsHidden;
+			}
 			if (KeyPressed(VK_TAB)) {
 				g_state.hiddenByKey = 0;
 				if (a_snap.target.valid) {
@@ -879,7 +887,7 @@ namespace sac::ui
 		//      screen, ship selection), the rings, arrows, node markers and windows are laid out and drawn.
 		//   5. The right-click list, if open, is drawn on top; then the cursor (see DrawCursor).
 		//   6. g_wantMouse tells OnInput whether the next press belongs to the mod.
-		void __stdcall DrawHud()
+		void DrawHudFrame()
 		{
 			const auto& settings = Settings::Get();
 
@@ -1031,7 +1039,9 @@ namespace sac::ui
 				// Rings
 				GizmoGeometry geo;
 				RingHit       hit;
-				if (settings.showRings) {
+				// the toggle key hides the rotation and offset controls: rings, shift arrows and both windows
+				const bool showControls = !g_state.controlsHidden;
+				if (settings.showRings && showControls) {
 					GizmoInput in;
 					in.center = t.center;
 					in.radius = t.radius * settings.ringScale;
@@ -1045,7 +1055,7 @@ namespace sac::ui
 				}
 
 				// The windows: axis and position always (with the value panel on), experimental on request
-				const bool     windows = settings.showPanel;
+				const bool     windows = settings.showPanel && showControls;
 				ControlsLayout controls{};
 				PanelAction    hover = PanelAction::kNone;
 				AdvancedAction posHover = AdvancedAction::kNone;
@@ -1082,7 +1092,7 @@ namespace sac::ui
 				AdvancedState        adv;
 				adv.offset = g_state.sentOffsetValid && g_state.sentOffsetForm == t.formID ? g_state.sentOffset : t.offset;
 				adv.step = settings.shiftStep;
-				adv.arrows = settings.showShiftArrows;
+				adv.arrows = settings.showShiftArrows && showControls;
 
 				// Shift arrows on the part
 				ArrowGeometry arrows;
@@ -1321,6 +1331,28 @@ namespace sac::ui
 		// A part picked from the list is clicked for the builder (it selects what is clicked): the pointer
 		// jumps to a spot where that part is in front, presses and releases over two frames, and comes back.
 		std::atomic<bool> g_synthClicking{ false };
+
+		// The HUD element SFSE Menu Framework calls every frame: DrawHudFrame, timed with diagnostics on
+		// (the render thread's own summary goes to the log every 10 s).
+		void __stdcall DrawHud()
+		{
+			static core::Profiler s_prof;
+			static std::uint64_t  s_reportMs = 0;
+			if (!Settings::Get().diagnostics) {
+				DrawHudFrame();
+				return;
+			}
+			{
+				core::Profiler::Timer t(&s_prof, "overlay");
+				DrawHudFrame();
+			}
+			s_prof.Frame();
+			const auto now = ::GetTickCount64();
+			if (now - s_reportMs > 10000) {
+				s_reportMs = now;
+				REX::INFO("{}", s_prof.Report("Perf, render thread, ms"));
+			}
+		}
 
 		// Makes the builder select a part picked from the right-click list: the game thread has found a spot
 		// where that part is in front; the real mouse is moved there, clicked (press and release on separate

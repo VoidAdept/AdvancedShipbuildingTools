@@ -31,6 +31,9 @@ namespace sac
 		float uiScale{ 1.0f };
 		bool  showExperimental{ false };  // the experimental window (node control)
 		bool  showShiftArrows{ true };  // X/Y/Z shift arrows on the selected part
+		// Key that shows / hides the rotation and offset controls (rings, shift arrows, axis and position
+		// windows) while building. A Windows virtual-key code; 0 = no key. Default H.
+		int   keyToggleControls{ 0x48 };
 		float shiftStep{ 0.1f };        // metres per arrow click / drag step
 		bool  showPivotMarker{ true };  // mark the point the selected part turns about
 		bool  showNodeArrows{ true };   // arrows on the selected part's nodes while the experimental window is open
