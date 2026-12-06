@@ -27,6 +27,8 @@ Fixes:
   undoing a move of the turned part no longer drops the turn of everything attached to it.
 - Turns are re-captured once the builder has finished remaking the ship after an undo / redo, not
   half-way through it (which captured every turned part twice).
+- The overlay's windows shrink together to fit in one column when the screen is too short for them
+  at the chosen UI scale, instead of spilling into a second column.
 
 Faster:
 - Class checks on game objects are cached: scans, part collection and the snap graph do far less work.
