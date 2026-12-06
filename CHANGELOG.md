@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0
+## 0.1.2
 
 New in the axis window:
 - **Type an exact angle.** Click an X / Y / Z value, type the angle (a minus key flips the sign), Enter

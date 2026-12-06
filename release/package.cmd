@@ -13,7 +13,7 @@ mkdir "%OUT%\SFSE\Plugins"
 copy /Y "%BIN%\AdvancedShipbuildingTools.dll" "%OUT%\SFSE\Plugins\" >nul
 copy /Y "data\SFSE\Plugins\AdvancedShipbuildingTools.ini" "%OUT%\SFSE\Plugins\" >nul
 copy /Y "%~dp0README.md" "%OUT%\" >nul
-if exist "%~dp0AdvancedShipbuildingTools-0.2.0.zip" del "%~dp0AdvancedShipbuildingTools-0.2.0.zip"
-powershell -NoProfile -Command "Compress-Archive -Path '%OUT%\*' -DestinationPath '%~dp0AdvancedShipbuildingTools-0.2.0.zip'"
-echo Packaged: %~dp0AdvancedShipbuildingTools-0.2.0.zip
+if exist "%~dp0AdvancedShipbuildingTools-0.1.2.zip" del "%~dp0AdvancedShipbuildingTools-0.1.2.zip"
+powershell -NoProfile -Command "Compress-Archive -Path '%OUT%\*' -DestinationPath '%~dp0AdvancedShipbuildingTools-0.1.2.zip'"
+echo Packaged: %~dp0AdvancedShipbuildingTools-0.1.2.zip
 endlocal
