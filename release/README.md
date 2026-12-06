@@ -34,6 +34,11 @@ In the ship builder, select a part: the rings and the axis panel appear.
 - **Right-click** over parts to list everything under the cursor (each highlighted in its row's
   colour) and pick one.
 - **R / F** move up and down a deck; the step can be changed in the Experimental window (EXP).
+- **Click a value** (X, Y or Z) to type an exact angle; Enter applies it, Esc cancels.
+- **Copy / Paste** a turn and shift between parts.
+- **Padlock** at the end of a row: locks that turn or shift axis, so nothing changes it until it's
+  unlocked.
+- The builder's **undo / redo** bring back turns, shifts and turned nodes as they were at that step.
 - **H** shows or hides the rotation and offset controls (rings, shift arrows, axis and position
   windows); the key can be changed in the settings.
 - Settings: open the SFSE Menu Framework (F1) -> Advanced Shipbuilding Tools.

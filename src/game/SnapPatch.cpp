@@ -17,6 +17,9 @@
 //                             read for the way each node now faces (CompatibleHook).
 //   2b. Builder object        the second pair search is hooked only to learn the builder object (its
 //                             selection list and part table) and, with diagnostics, to count checks.
+//   2c. Other type checks     every other call of the node type check (found by scanning the code; the
+//                             add-part menu's filter among them) answers yes with "any node type" on
+//                             while the builder is open (OtherCompatHook).
 //   3. Alignment              the placement of a part snapped onto a turned node is recomputed so the
 //                             two nodes really meet (AlignHook).
 //   5. Reference rotation     the snap code's own calls of "rotation of a reference" return the matrix
@@ -45,6 +48,7 @@
 #include "probe/Rtti.h"
 #include "Settings.h"
 #include "game/GameAddress.h"
+#include "game/Status.h"
 
 #include <fstream>
 
@@ -69,6 +73,10 @@ namespace sac::snap
 		// read on every position, matrix and type lookup of the pair search: no lock to take
 		std::atomic<std::shared_ptr<const TurnMap>> g_turns{ std::make_shared<const TurnMap>() };
 		std::atomic<bool>                           g_diag{ false };
+		// Experimental "any node type": every node type mates with every other; only the distance decides.
+		std::atomic<bool>                           g_anyType{ false };
+		std::atomic<bool>                           g_typeHooked{ false };  // the main pair search's type check is ours
+		std::atomic<bool>                           g_inBuilder{ false };  // the ship builder is open (other callers are gated on it)
 		using NodeFn = const float* (*)(void* a_template, std::uint32_t a_node);
 		NodeFn g_nodePosition = nullptr;
 		using CompatFn = bool (*)(void* a_nodeA, void* a_nodeB);
@@ -309,10 +317,40 @@ namespace sac::snap
 
 		std::atomic<std::uintptr_t> g_builderObject{ 0 };  // r13 in the second pair search: its this
 
+		// Every other call of the node type check (found by scanning the game's code): among them the add-part
+		// menu's choice of which parts fit the selected node. With "any node type" on, and only while the ship
+		// builder is open, each gets "yes"; otherwise the game's own answer. Each call site is logged the
+		// first time it runs, so the log shows which ones the builder's menus use.
+		struct OtherSite
+		{
+			std::uintptr_t    returnAt{ 0 };
+			std::uint32_t     rva{ 0 };
+			std::atomic<bool> seen{ false };
+		};
+		constexpr std::size_t           kMaxOtherSites = 64;
+		std::array<OtherSite, kMaxOtherSites> g_otherSites;
+		std::size_t                     g_otherCount = 0;  // written once at install, before any call
+
+		bool OtherCompatHook(void* a_nodeA, void* a_nodeB)
+		{
+			const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+			const bool any = g_anyType.load(std::memory_order_relaxed) && g_inBuilder.load(std::memory_order_relaxed);
+			for (std::size_t i = 0; i < g_otherCount; ++i) {
+				auto& site = g_otherSites[i];
+				if (site.returnAt == ret) {
+					if (!site.seen.exchange(true, std::memory_order_relaxed)) {
+						REX::INFO("Node type check: first call from Starfield.exe+0x{:X}{}", site.rva, any ? " (any node type: answered yes)" : "");
+					}
+					break;
+				}
+			}
+			return any || g_compatible(a_nodeA, a_nodeB);
+		}
+
 		// the second pair search (Starfield.exe+0x48A730) keeps vanilla rules; counted only
 		bool SecondCompatHook(void* a_nodeA, void* a_nodeB)
 		{
-			const bool r = g_compatible(a_nodeA, a_nodeB);
+			const bool r = g_anyType.load(std::memory_order_relaxed) || g_compatible(a_nodeA, a_nodeB);
 			if (!g_diag.load(std::memory_order_relaxed)) {
 				return r;
 			}
@@ -336,6 +374,11 @@ namespace sac::snap
 		bool CompatibleHook(void* a_nodeA, void* a_nodeB, std::uintptr_t a_callerRsp)
 		{
 			g_distScale2 = g_baseDist2;
+			// experimental: any node mates with any node (equipment, top / bottom / side nodes...); the
+			// distance check right after this is all that decides
+			if (g_anyType.load(std::memory_order_relaxed)) {
+				return true;
+			}
 			const bool vanilla = g_compatible(a_nodeA, a_nodeB);
 			const auto turns = Turns();
 			if (turns->empty()) {
@@ -865,6 +908,18 @@ namespace sac::snap
 
 	void SetDiagnostics(bool a_on) noexcept { g_diag.store(a_on, std::memory_order_relaxed); }
 
+	void SetAnyNodeType(bool a_on) noexcept
+	{
+		if (g_anyType.exchange(a_on, std::memory_order_relaxed) != a_on) {
+			REX::INFO("Any node type {}: {}", a_on ? "on" : "off", a_on ? "every attachment node mates with every other, by distance alone" :
+																	   "node types are checked again");
+		}
+	}
+
+	bool AnyNodeTypeAvailable() noexcept { return g_typeHooked.load(std::memory_order_acquire); }
+
+	void SetBuilderOpen(bool a_open) noexcept { g_inBuilder.store(a_open, std::memory_order_relaxed); }
+
 	// See SnapPatch.h. The distance check compares squared distances, so the scale is stored squared.
 	void SetSensitivity(float a_distanceScale, float a_angleToleranceDeg) noexcept
 	{
@@ -977,6 +1032,7 @@ namespace sac::snap
 			static constexpr std::uint8_t expect[] = { 0x8B, 0xD6, 0x49, 0x8B, 0xCC, 0xE8 };
 			if (std::memcmp(reinterpret_cast<const void*>(site), expect, sizeof(expect)) != 0) {
 				REX::WARN("Snap patch: the builder code is not as expected (different game version?); turned parts keep vanilla snapping");
+				status::Set("Snapping onto turned parts", false, "builder code not as expected");
 				return false;
 			}
 			const auto call = site + 5;
@@ -984,6 +1040,7 @@ namespace sac::snap
 			std::memcpy(&rel, reinterpret_cast<const void*>(call + 1), 4);
 			if (call + 5 + rel != target) {
 				REX::WARN("Snap patch: unexpected call target; not installed");
+				status::Set("Snapping onto turned parts", false, "unexpected call target");
 				return false;
 			}
 			g_nodePosition = reinterpret_cast<NodeFn>(target);
@@ -999,6 +1056,7 @@ namespace sac::snap
 			trampoline.write_call<5>(call, reinterpret_cast<std::uintptr_t>(stub));
 			g_installed = true;
 			REX::INFO("Snap patch installed: turned parts' attachment nodes are found where they are");
+			status::Set("Snapping onto turned parts", true);
 		}
 
 		// 2. the node type check in the attachment-pair search (mov rcx,rsi / call A37C80)
@@ -1008,6 +1066,7 @@ namespace sac::snap
 		std::memcpy(&rel2, reinterpret_cast<const void*>(site2 + 4), 4);
 		if (std::memcmp(reinterpret_cast<const void*>(site2), expect2, sizeof(expect2)) != 0 || site2 + 3 + 5 + rel2 != game::At(0xA37C80)) {
 			REX::WARN("Snap patch: pair search not as expected; turned nodes keep vanilla type rules");
+			status::Set("Turned nodes mate by facing", false, "pair search not as expected");
 			return true;
 		}
 		g_compatible = reinterpret_cast<CompatFn>(game::At(0xA37C80));
@@ -1023,6 +1082,8 @@ namespace sac::snap
 		std::memcpy(stub2, c2.data(), c2.size());
 		trampoline.write_call<5>(site2 + 3, reinterpret_cast<std::uintptr_t>(stub2));
 		REX::INFO("Snap patch installed: turned parts' nodes mate by the way they now face");
+		status::Set("Turned nodes mate by facing", true);
+		g_typeHooked.store(true, std::memory_order_release);
 		// 2b. measurement: the second pair search's type check (mov rdx,rbx / mov rcx,rdi / call A37C80)
 		{
 			const auto   at = game::At(0x48A9D1);
@@ -1044,6 +1105,66 @@ namespace sac::snap
 				REX::INFO("Snap patch: counting the second pair search's type checks");
 			}
 		}
+		// 2c. every other call of the node type check in the game's code (the add-part menu's filter of which
+		// parts fit a node, and any other builder use): hooked so "any node type" reaches them too. Found by
+		// scanning the code section for CALLs to it; a hit counts only if the code right after it uses the
+		// answer (test al,al / movzx / mov from al), so a stray byte run is never patched.
+		{
+			const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+			const auto target = game::At(0xA37C80);
+			const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+			const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+			const auto* sec = IMAGE_FIRST_SECTION(nt);
+			std::uintptr_t from = 0, to = 0;
+			for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+				if (std::memcmp(sec[i].Name, ".text", 5) == 0) {
+					from = base + sec[i].VirtualAddress;
+					to = from + sec[i].Misc.VirtualSize;
+					break;
+				}
+			}
+			std::vector<std::uintptr_t> sites;
+			std::size_t                 rejected = 0;
+			for (std::uintptr_t at = from; from && at + 8 < to; ++at) {
+				if (*reinterpret_cast<const std::uint8_t*>(at) != 0xE8) {
+					continue;
+				}
+				std::int32_t rel = 0;
+				std::memcpy(&rel, reinterpret_cast<const void*>(at + 1), 4);
+				if (at + 5 + rel != target) {
+					continue;
+				}
+				const auto* n = reinterpret_cast<const std::uint8_t*>(at + 5);
+				const bool  usesAl = (n[0] == 0x84 && n[1] == 0xC0) ||                                     // test al,al
+				                    (n[0] == 0x0F && n[1] == 0xB6 && (n[2] & 0x07) == 0 && (n[2] & 0xC0) == 0xC0) ||  // movzx r32,al
+				                    (n[0] == 0x88 && (n[1] & 0x38) == 0) ||                                  // mov r/m8,al
+				                    ((n[0] & 0xF0) == 0x40 && n[1] == 0x88 && (n[2] & 0x38) == 0) ||          // REX mov r/m8,al
+				                    ((n[0] & 0xF0) == 0x40 && n[1] == 0x0F && n[2] == 0xB6 && (n[3] & 0xC7) == 0xC0) ||  // REX movzx r,al
+				                    ((n[0] == 0x3A || n[0] == 0x38) && (n[1] & 0x38) == 0);                    // cmp al,r/m8
+				if (!usesAl) {
+					++rejected;
+					continue;
+				}
+				sites.push_back(at);
+			}
+			if (sites.size() > kMaxOtherSites) {
+				REX::WARN("Snap patch: {} other calls of the node type check found (more than expected); the add-part menu keeps vanilla node types",
+					sites.size());
+			} else {
+				for (const auto at : sites) {
+					auto& site = g_otherSites[g_otherCount++];
+					site.returnAt = at + 5;
+					site.rva = static_cast<std::uint32_t>(at - base);
+					trampoline.write_call<5>(at, reinterpret_cast<std::uintptr_t>(&OtherCompatHook));
+				}
+				std::string list;
+				for (std::size_t i = 0; i < g_otherCount; ++i) {
+					list += std::format("{}0x{:X}", i ? ", " : "", g_otherSites[i].rva);
+				}
+				REX::INFO("Snap patch: {} other calls of the node type check hooked for \"any node type\" ({}){}", g_otherCount, list.empty() ? "none" : list,
+					rejected ? std::format("; {} look-alikes skipped", rejected) : std::string());
+			}
+		}
 		// 3. the placement solve in the alignment (mov rcx,r12 / call 4956B0)
 		const auto site3 = game::At(0x495D4F);
 		static constexpr std::uint8_t expect3[] = { 0x49, 0x8B, 0xCC, 0xE8 };
@@ -1053,6 +1174,7 @@ namespace sac::snap
 		if (std::memcmp(reinterpret_cast<const void*>(site3), expect3, sizeof(expect3)) != 0 || site3 + 3 + 5 + rel3 != game::At(0x4956B0) ||
 			std::memcmp(reinterpret_cast<const void*>(game::At(0xB3D160)), expectMatrix, sizeof(expectMatrix)) != 0) {
 			REX::WARN("Snap patch: alignment not as expected; parts snapped to turned nodes may land off");
+			status::Set("Alignment on turned nodes", false, "alignment not as expected");
 		} else {
 			g_alignSolve = reinterpret_cast<AlignFn>(game::At(0x4956B0));
 			g_refMatrix = reinterpret_cast<RefMatrixFn>(game::At(0xB3D160));
@@ -1069,6 +1191,7 @@ namespace sac::snap
 			std::memcpy(stub3, c3.data(), c3.size());
 			trampoline.write_call<5>(site3 + 3, reinterpret_cast<std::uintptr_t>(stub3));
 			REX::INFO("Snap patch installed: parts snapped to turned nodes are placed with the nodes meeting");
+			status::Set("Alignment on turned nodes", true);
 		}
 		// 5. the snap code's own calls of the reference rotation (pair search x4, alignment, placement)
 		g_matrixGame = reinterpret_cast<RefMatrixFn>(game::At(0xB3D160));
@@ -1086,6 +1209,7 @@ namespace sac::snap
 				++patched;
 			}
 			REX::INFO("Snap patch installed: the snap code sees turned parts the way they are drawn ({} of 6 call sites)", patched);
+			status::Set("Snap code sees turns", patched == 6, std::format("{} of 6 call sites", patched));
 		}
 		// (5b/5c, measurement detours on the rotation lookup and the type check, retired: their findings
 		// are in, and each was one more patch on hot game code)
@@ -1106,6 +1230,7 @@ namespace sac::snap
 				++patched;
 			}
 			REX::INFO("Snap patch installed: turned parts' nodes are free or taken by where they are now ({} of 4 call sites)", patched);
+			status::Set("Free / taken nodes", patched == 4, std::format("{} of 4 call sites", patched));
 		}
 		// 6. where the snap code reads a reference's position (right after each of its rotation calls):
 		// a shifted model's reference reads as if unshifted, so its nodes stay where they were.
@@ -1164,6 +1289,7 @@ namespace sac::snap
 				++patched;
 			}
 			REX::INFO("Snap patch installed: shifted models keep their nodes in place ({} of 7 sites)", patched);
+			status::Set("Shift keeps nodes in place", patched == 7, std::format("{} of 7 sites", patched));
 		}
 		// 7. snap distance: the pair search accepts a pair when its squared gap is below a threshold
 		// (vmovss xmm0,[rsp+20h] / vmulss xmm4,xmm0,[rsp+30h]); a stub scales that threshold.
@@ -1181,8 +1307,10 @@ namespace sac::snap
 				trampoline.write_call<5>(at, reinterpret_cast<std::uintptr_t>(stub));
 				REL::WriteSafeFill(at + 5, 0x90, sizeof(expect7) - 5);
 				REX::INFO("Snap patch installed: adjustable snap distance");
+				status::Set("Snap distance setting", true);
 			} else {
 				REX::WARN("Snap patch: snap distance check not as expected; the distance setting has no effect");
+				status::Set("Snap distance setting", false, "check not as expected");
 			}
 		}
 		// 8. the snap step's own distance check on the move (see NeededMoveHook)
@@ -1214,6 +1342,7 @@ namespace sac::snap
 				trampoline.write_call<5>(cmp, reinterpret_cast<std::uintptr_t>(stub));
 				REL::WriteSafeFill(cmp + 5, 0x90, 15 - 5);
 				REX::INFO("Snap patch installed: the snap step reaches nodes an off-angle turn has lifted or lowered");
+				status::Set("Snap step on off-angle turns", true);
 				// measurement: the snap step's move and rotation of the held parts
 				const auto hookCall = [&](std::uint32_t a_rva, std::uint32_t a_target, std::uintptr_t a_fn) {
 					const auto   at = game::At(a_rva);
@@ -1230,6 +1359,7 @@ namespace sac::snap
 				hookCall(0x4893BF, 0x845170, reinterpret_cast<std::uintptr_t>(&SetAnglesHook));
 			} else {
 				REX::WARN("Snap patch: snap step not as expected; parts may not reach nodes an off-angle turn has lifted");
+				status::Set("Snap step on off-angle turns", false, "snap step not as expected");
 			}
 		}
 		return true;
@@ -1371,6 +1501,7 @@ namespace sac::snap
 		if (!patched) {
 			REX::WARN("Floor step: the builder's floor change calls were not found; the R / F step setting has no effect");
 		}
+		status::Set("Deck step setting", patched > 0, patched > 0 ? std::format("{} calls", patched) : "floor change calls not found");
 		return patched > 0;
 	}
 }

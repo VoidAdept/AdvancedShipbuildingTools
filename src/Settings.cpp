@@ -101,6 +101,7 @@ namespace sac
 		showExperimental = ReadBool(ini, "UI", "bShowExperimental", d.showExperimental);
 		showShiftArrows = ReadBool(ini, "UI", "bShowShiftArrows", d.showShiftArrows);
 		keyToggleControls = ReadInt(ini, "UI", "iToggleControlsKey", d.keyToggleControls);
+		lockedAxes = ReadInt(ini, "UI", "iLockedAxes", d.lockedAxes);
 		shiftStep = ReadFloat(ini, "UI", "fShiftStep", d.shiftStep);
 		showPivotMarker = ReadBool(ini, "UI", "bShowPivotMarker", d.showPivotMarker);
 		showNodeArrows = ReadBool(ini, "UI", "bShowNodeArrows", d.showNodeArrows);
@@ -130,6 +131,9 @@ namespace sac
 		showDebugOverlay = ReadBool(ini, "Debug", "bShowOverlay", d.showDebugOverlay);
 		diagnostics = ReadBool(ini, "Debug", "bDiagnostics", d.diagnostics);
 		nativeSnap = ReadBool(ini, "Experimental", "bNativeSnap", d.nativeSnap);
+		anyNodeType = ReadBool(ini, "Experimental", "bAnyNodeType", d.anyNodeType);
+		snapDistanceScale = ReadFloat(ini, "Snap", "fDistanceScale", d.snapDistanceScale);
+		snapAngleTolerance = ReadFloat(ini, "Snap", "fAngleTolerance", d.snapAngleTolerance);
 
 		static constexpr const char* kAxisKey[3]{ "X", "Y", "Z" };
 		for (int k = 0; k < 3; ++k) {
@@ -162,6 +166,7 @@ namespace sac
 		Write(ini, "UI", "bShowExperimental", showExperimental ? "1" : "0");
 		Write(ini, "UI", "bShowShiftArrows", showShiftArrows ? "1" : "0");
 		Write(ini, "UI", "iToggleControlsKey", std::to_string(keyToggleControls));
+		Write(ini, "UI", "iLockedAxes", std::to_string(lockedAxes));
 		Write(ini, "UI", "fShiftStep", std::format("{:.2f}", shiftStep));
 		Write(ini, "UI", "bShowPivotMarker", showPivotMarker ? "1" : "0");
 		Write(ini, "UI", "bShowNodeArrows", showNodeArrows ? "1" : "0");
@@ -191,6 +196,9 @@ namespace sac
 		Write(ini, "Debug", "bShowOverlay", showDebugOverlay ? "1" : "0");
 		Write(ini, "Debug", "bDiagnostics", diagnostics ? "1" : "0");
 		Write(ini, "Experimental", "bNativeSnap", nativeSnap ? "1" : "0");
+		Write(ini, "Experimental", "bAnyNodeType", anyNodeType ? "1" : "0");
+		Write(ini, "Snap", "fDistanceScale", std::format("{:.2f}", snapDistanceScale));
+		Write(ini, "Snap", "fAngleTolerance", std::format("{:.1f}", snapAngleTolerance));
 		static constexpr const char* kAxisKey[3]{ "X", "Y", "Z" };
 		for (int k = 0; k < 3; ++k) {
 			Write(ini, "Colours", std::format("sAxis{}", kAxisKey[k]).c_str(), ColourText(axisColour[k]));
@@ -207,6 +215,7 @@ namespace sac
 			stepDegrees = 5;
 		}
 		ringScale = std::clamp(ringScale, 0.3f, 4.0f);
+		lockedAxes &= 0x3F;
 		if (keyToggleControls < 0 || keyToggleControls > 254) {
 			keyToggleControls = 0x48;
 		}
@@ -215,6 +224,8 @@ namespace sac
 		panelY = std::clamp(panelY, 0.0f, 1.0f);
 		uiScale = std::clamp(uiScale, 0.5f, 3.0f);
 		shiftStep = std::clamp(shiftStep, 0.01f, 1.0f);
+		snapDistanceScale = std::clamp(snapDistanceScale, 0.25f, 4.0f);
+		snapAngleTolerance = std::clamp(snapAngleTolerance, 5.0f, 60.0f);
 		floorStep = floorStep <= 0.0f ? 0.0f : std::clamp(floorStep, kFloorStepMin, kFloorStepMax);
 		if (nodeStep != 90 && nodeStep != 45 && nodeStep != 15 && nodeStep != 5) {
 			nodeStep = 90;

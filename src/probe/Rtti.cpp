@@ -56,25 +56,6 @@ namespace sac::rtti
 			a_out.assign(buf);
 			return true;
 		}
-
-		// The CompleteObjectLocator of an object, through its vtable; false unless everything checks out.
-		bool GetLocator(const void* a_object, CompleteObjectLocator& a_col) noexcept
-		{
-			const auto& image = GameImage();
-			std::uintptr_t vtbl = 0;
-			if (!a_object || !SafeReadPtr(reinterpret_cast<std::uintptr_t>(a_object), vtbl) || !image.Contains(vtbl)) {
-				return false;
-			}
-			std::uintptr_t colAddr = 0;
-			if (!SafeReadPtr(vtbl - sizeof(void*), colAddr) || !image.Contains(colAddr)) {
-				return false;
-			}
-			if (!SafeCopy(colAddr, &a_col, sizeof(a_col)) || a_col.signature != 1) {
-				return false;
-			}
-			// Self-check: the locator records its own RVA.
-			return image.base + static_cast<std::uint32_t>(a_col.self) == colAddr;
-		}
 	}
 
 	// The address range of Starfield.exe in memory (vtables and RTTI records must lie inside it).
@@ -232,45 +213,114 @@ namespace sac::rtti
 		return out;
 	}
 
+	// ---- Per-vtable cache ------------------------------------------------------------------------------
+	// A class's vtable sits in the game image and never moves, and its RTTI never changes, so everything
+	// RTTI can say about an object depends only on its vtable pointer. The first question about a vtable
+	// walks the records (a few guarded reads per base class, plus demangling); every later question about
+	// any object of that class is one map lookup. The mod asks "is this a TESObjectREFR?" thousands of
+	// times per scan, so this is most of what a scan used to cost.
+	namespace
+	{
+		struct VTableInfo
+		{
+			bool                                     valid{ false };    // a well-formed locator was found
+			bool                                     primary{ false };  // the object starts at the complete object
+			std::string                              name;              // most-derived class
+			std::vector<std::pair<std::string, bool>> bases;            // name, and "at offset 0, not virtual"
+		};
+
+		struct VTableCache
+		{
+			static constexpr std::size_t kMaxEntries = 1 << 16;  // garbage pointers from memory walks add up
+			std::shared_mutex lock;
+			std::unordered_map<std::uintptr_t, std::shared_ptr<const VTableInfo>> map;
+		};
+
+		VTableCache& VTables() noexcept
+		{
+			static VTableCache cache;
+			return cache;
+		}
+
+		std::shared_ptr<const VTableInfo> BuildInfo(std::uintptr_t a_vtbl)
+		{
+			auto info = std::make_shared<VTableInfo>();
+			const auto& image = GameImage();
+			std::uintptr_t colAddr = 0;
+			CompleteObjectLocator col{};
+			if (!SafeReadPtr(a_vtbl - sizeof(void*), colAddr) || !image.Contains(colAddr) ||
+				!SafeCopy(colAddr, &col, sizeof(col)) || col.signature != 1 ||
+				image.base + static_cast<std::uint32_t>(col.self) != colAddr) {
+				return info;
+			}
+			const auto base = image.base;
+			std::string raw;
+			if (!ReadName(base + static_cast<std::uint32_t>(col.typeDescriptor), raw)) {
+				return info;
+			}
+			info->valid = true;
+			info->primary = col.offset == 0;
+			info->name = Demangle(raw);
+			ClassHierarchyDescriptor chd{};
+			if (!SafeCopy(base + static_cast<std::uint32_t>(col.classDescriptor), &chd, sizeof(chd))) {
+				return info;
+			}
+			const std::uint32_t count = std::min(chd.numBaseClasses, kMaxBases);
+			for (std::uint32_t i = 0; i < count; ++i) {
+				std::int32_t bcdRva = 0;
+				if (!SafeCopy(base + static_cast<std::uint32_t>(chd.baseClassArray) + i * sizeof(std::int32_t), &bcdRva,
+						sizeof(bcdRva))) {
+					break;
+				}
+				BaseClassDescriptor bcd{};
+				if (!SafeCopy(base + static_cast<std::uint32_t>(bcdRva), &bcd, sizeof(bcd))) {
+					break;
+				}
+				std::string bname;
+				if (ReadName(base + static_cast<std::uint32_t>(bcd.typeDescriptor), bname)) {
+					// pmd = { mdisp, pdisp, vdisp }; pdisp == -1 means not a virtual base.
+					info->bases.emplace_back(Demangle(bname), bcd.pmd[0] == 0 && bcd.pmd[1] == -1);
+				}
+			}
+			return info;
+		}
+
+		// What RTTI says about the object's class, or null if the object has no readable vtable in the image.
+		std::shared_ptr<const VTableInfo> InfoOf(const void* a_object)
+		{
+			std::uintptr_t vtbl = 0;
+			if (!a_object || !SafeReadPtr(reinterpret_cast<std::uintptr_t>(a_object), vtbl) || !GameImage().Contains(vtbl)) {
+				return nullptr;
+			}
+			auto& cache = VTables();
+			{
+				std::shared_lock guard(cache.lock);
+				if (const auto it = cache.map.find(vtbl); it != cache.map.end()) {
+					return it->second;
+				}
+			}
+			auto info = BuildInfo(vtbl);
+			std::unique_lock guard(cache.lock);
+			if (cache.map.size() >= VTableCache::kMaxEntries) {
+				cache.map.clear();
+			}
+			cache.map.emplace(vtbl, info);
+			return info;
+		}
+	}
+
 	std::string ClassName(const void* a_object)
 	{
-		CompleteObjectLocator col{};
-		if (!GetLocator(a_object, col)) {
-			return {};
-		}
-		std::string raw;
-		if (!ReadName(GameImage().base + static_cast<std::uint32_t>(col.typeDescriptor), raw)) {
-			return {};
-		}
-		return Demangle(raw);
+		const auto info = InfoOf(a_object);
+		return info && info->valid ? info->name : std::string();
 	}
 
 	std::vector<std::string> Hierarchy(const void* a_object)
 	{
 		std::vector<std::string> out;
-		CompleteObjectLocator    col{};
-		if (!GetLocator(a_object, col)) {
-			return out;
-		}
-		const auto               base = GameImage().base;
-		ClassHierarchyDescriptor chd{};
-		if (!SafeCopy(base + static_cast<std::uint32_t>(col.classDescriptor), &chd, sizeof(chd))) {
-			return out;
-		}
-		const std::uint32_t count = std::min(chd.numBaseClasses, kMaxBases);
-		for (std::uint32_t i = 0; i < count; ++i) {
-			std::int32_t bcdRva = 0;
-			if (!SafeCopy(base + static_cast<std::uint32_t>(chd.baseClassArray) + i * sizeof(std::int32_t), &bcdRva,
-					sizeof(bcdRva))) {
-				break;
-			}
-			BaseClassDescriptor bcd{};
-			if (!SafeCopy(base + static_cast<std::uint32_t>(bcdRva), &bcd, sizeof(bcd))) {
-				break;
-			}
-			std::string raw;
-			if (ReadName(base + static_cast<std::uint32_t>(bcd.typeDescriptor), raw)) {
-				out.push_back(Demangle(raw));
+		if (const auto info = InfoOf(a_object); info && info->valid) {
+			for (const auto& [name, atZero] : info->bases) {
+				out.push_back(name);
 			}
 		}
 		return out;
@@ -278,30 +328,13 @@ namespace sac::rtti
 
 	bool IsA(const void* a_object, std::string_view a_base)
 	{
-		CompleteObjectLocator col{};
-		if (!GetLocator(a_object, col) || col.offset != 0) {
-			return false;  // pointer into a secondary base sub-object
+		const auto info = InfoOf(a_object);
+		if (!info || !info->valid || !info->primary) {
+			return false;  // no class, or a pointer into a secondary base sub-object
 		}
-		const auto               base = GameImage().base;
-		ClassHierarchyDescriptor chd{};
-		if (!SafeCopy(base + static_cast<std::uint32_t>(col.classDescriptor), &chd, sizeof(chd))) {
-			return false;
-		}
-		const std::uint32_t count = std::min(chd.numBaseClasses, kMaxBases);
-		for (std::uint32_t i = 0; i < count; ++i) {
-			std::int32_t bcdRva = 0;
-			if (!SafeCopy(base + static_cast<std::uint32_t>(chd.baseClassArray) + i * sizeof(std::int32_t), &bcdRva,
-					sizeof(bcdRva))) {
-				return false;
-			}
-			BaseClassDescriptor bcd{};
-			if (!SafeCopy(base + static_cast<std::uint32_t>(bcdRva), &bcd, sizeof(bcd))) {
-				return false;
-			}
-			std::string raw;
-			if (ReadName(base + static_cast<std::uint32_t>(bcd.typeDescriptor), raw) && Demangle(raw) == a_base) {
-				// pmd = { mdisp, pdisp, vdisp }; pdisp == -1 means not a virtual base.
-				return bcd.pmd[0] == 0 && bcd.pmd[1] == -1;
+		for (const auto& [name, atZero] : info->bases) {
+			if (name == a_base) {
+				return atZero;
 			}
 		}
 		return false;

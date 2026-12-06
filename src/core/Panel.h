@@ -3,6 +3,8 @@
 // Pure logic; drawing happens in ui/Overlay.cpp.
 
 #include <array>
+#include <optional>
+#include <string_view>
 
 #include "core/Math.h"
 
@@ -42,6 +44,14 @@ namespace sac
 		kTogglePivotMarker,  // show / hide the pivot point on the part
 		kPrevPivotNode,      // joint pivot: the previous attachment node of the part (or the automatic joint)
 		kNextPivotNode,      // joint pivot: the next one
+		kEditX,              // the value boxes: type an exact angle
+		kEditY,
+		kEditZ,
+		kCopy,               // copy this part's turn, pivot and shift
+		kPaste,              // put the copied turn, pivot and shift on this part
+		kLockX,              // the padlocks at the end of each row: hold that axis's angle
+		kLockY,
+		kLockZ,
 		kBackground  // inside the panel but not on a control: swallow the click
 	};
 
@@ -53,6 +63,7 @@ namespace sac
 		std::array<Rect, 3> dec;
 		std::array<Rect, 3> value;
 		std::array<Rect, 3> inc;
+		std::array<Rect, 3> lock;   // padlock at the end of each row
 		Rect                reset;
 		Rect                step;
 		Rect                space;
@@ -61,6 +72,8 @@ namespace sac
 		Rect                nodePrev;     // pick the pivot node: < name >
 		Rect                nodeValue;
 		Rect                nodeNext;
+		Rect                copy;         // Copy / Paste, the bottom row
+		Rect                paste;
 		Rect                experimental; // EXP toggle, in the heading
 		Rect                nodes;        // NODES toggle, beside it
 		float               scale{ 1.0f };
@@ -90,6 +103,17 @@ namespace sac
 	// Applies a panel action. Returns true if the rotation of the part changed.
 	bool ApplyPanelAction(PanelState& a_state, PanelAction a_action) noexcept;
 
+	// ---- typed angles: click a value box, type, Enter
+
+	// What was typed ("-37", "120", "") as an angle in (-180, 180]; nothing if it is not a whole number.
+	[[nodiscard]] std::optional<int> ParseTypedAngle(std::string_view a_text) noexcept;
+
+	// Puts a typed angle on one axis of the panel. A restricted part (90 degree lock) takes the nearest
+	// quarter turn; otherwise, an angle that is not a multiple of the step switches the step to 1 degree,
+	// so the part turns to exactly what was typed (the game thread snaps angles to the step).
+	void ApplyTypedAngle(PanelState& a_state, Axis a_axis, int a_degrees) noexcept;
+
+
 	// ---- position window (shift the model; its attachment nodes stay put) and experimental window
 	// (snap sensitivity)
 
@@ -110,6 +134,9 @@ namespace sac
 		kAngleDec,
 		kAngleInc,
 		kSnapReset,
+		kLockShiftX,  // the padlocks at the end of each shift row: hold that axis's shift
+		kLockShiftY,
+		kLockShiftZ,
 		kBackground
 	};
 
@@ -121,6 +148,7 @@ namespace sac
 		std::array<Rect, 3> dec;
 		std::array<Rect, 3> value;
 		std::array<Rect, 3> inc;
+		std::array<Rect, 3> lock;
 		Rect                reset;
 		Rect                step;
 		Rect                arrows;
@@ -159,6 +187,7 @@ namespace sac
 		kFloorDec,
 		kFloorInc,
 		kFloorReset,
+		kToggleAnyNode,
 		kBackground
 	};
 
@@ -178,6 +207,8 @@ namespace sac
 		Rect                pickList;  // right-click parts list on / off
 		Rect                floorHeading;  // section: Deck Control Increments (divider above)
 		Rect                floorDec, floorValue, floorInc, floorReset;  // the builder's R / F height step
+		Rect                rulesHeading;  // section: Attachment Rules (divider above)
+		Rect                anyNode;  // any node type connects (distance only) on / off
 		float               scale{ 1.0f };
 		bool                rotation{ true };  // the node rotation rows are shown (off: their rects are empty)
 	};
@@ -223,4 +254,21 @@ namespace sac
 
 	// Applies an advanced-panel action. Returns true if the shift changed.
 	bool ApplyAdvancedAction(AdvancedState& a_state, AdvancedAction a_action) noexcept;
+
+	// ---- axis locks: a padlock on each turn row and each shift row
+	// A locked axis keeps its value whatever else changes: rings, arrows, keys, typed angles, Reset and
+	// Paste all leave it alone. The locks apply to whichever part is selected.
+	struct AxisLocks
+	{
+		std::array<bool, 3> turn{};   // X, Y, Z angle
+		std::array<bool, 3> shift{};  // X, Y, Z shift
+
+		[[nodiscard]] int  Bits() const noexcept;  // turn in bits 0-2, shift in bits 3-5 (the INI value)
+		static AxisLocks   FromBits(int a_bits) noexcept;
+	};
+
+	// a_after with each locked angle put back to its value in a_before (everything else as in a_after).
+	[[nodiscard]] PanelState KeepLocked(const PanelState& a_before, PanelState a_after, const std::array<bool, 3>& a_locked) noexcept;
+	// The same for a shift.
+	[[nodiscard]] Vec3 KeepLockedShift(Vec3 a_before, Vec3 a_after, const std::array<bool, 3>& a_locked) noexcept;
 }

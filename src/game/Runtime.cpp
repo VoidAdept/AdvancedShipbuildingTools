@@ -808,6 +808,7 @@ namespace sac
 		_openedAtMs = NowMs();
 		_autoScanned = false;
 		_autoDumped = false;
+		_firstScanEditing = false;
 		_sceneRoot = 0;
 		_candidates.clear();
 		_cameras.clear();
@@ -834,11 +835,17 @@ namespace sac
 		_hover = {};
 		_selectedModule = 0;
 		_registry.clear();
+		_history.clear();
+		_historyOrder.clear();
+		_wasRebuilding = false;
+		_restorePending = false;
+		_rebuildWaitingForParts = false;
 		_lastMaintainMs = 0;
 		_partsSignature = 0;
 		_snapLogged = false;
 		_graph.clear();
 		_graphRoot = 0;
+		_scanJob.reset();
 		_templateNodes.clear();
 		_solveDirty = false;
 		_graphSignature = 0;
@@ -932,8 +939,12 @@ namespace sac
 	{
 		cosave::Tick();
 		ProcessMenuEvents();
-		snap::SetSensitivity(kDefaultDistanceScale, kDefaultAngleTolerance);  // the builder's own distance; nearest facing for turned nodes
+		// snap distance and facing tolerance for turned nodes ([Snap] in the INI; defaults: the builder's own
+		// distance, and the nearest way the part's nodes faced)
+		snap::SetSensitivity(Settings::Get().snapDistanceScale, Settings::Get().snapAngleTolerance);
 		snap::SetDiagnostics(Settings::Get().diagnostics);
+		snap::SetAnyNodeType(Settings::Get().anyNodeType);
+		snap::SetBuilderOpen(_builderOpen.load(std::memory_order_acquire));
 
 		for (auto& at : _blueprintDumpAt) {
 			if (at && NowMs() >= at && !_builderOpen.load(std::memory_order_acquire)) {
@@ -975,16 +986,24 @@ namespace sac
 		using Timer = core::Profiler::Timer;
 		if (!_autoScanned && NowMs() - _openedAtMs > 1500) {
 			_autoScanned = true;
+			_firstScanEditing = _builderModeKnown && _builderMode != kShipSelectMode;
 			Timer t(a_prof, "first scan");
 			ScanCameras();
-			ScanBuilder(false);
+			ScanBuilder(false, false, true);
 		}
-		// one fuller scan per session once the builder has settled (parts loaded)
-		if (!_autoDumped && NowMs() - _openedAtMs > 6000) {
+		if (_scanJob) {
+			Timer t(a_prof, "scan slice");
+			ContinueScan();
+		}
+		// A second scan once the builder has settled (parts loaded), if the first one missed something (it is
+		// a short hitch, so not when it found everything), or with diagnostics on for the full log.
+		if (!_autoDumped && !_scanJob && NowMs() - _openedAtMs > 6000) {
 			_autoDumped = true;
-			Timer t(a_prof, "second scan");
-			// detailed logging only for diagnostics; a deep scan whenever the camera is still missing
-			ScanBuilder(settings.diagnostics, _cameras.empty());
+			if (settings.diagnostics || !_firstScanEditing || _workCells.empty() || _cameras.empty()) {
+				Timer t(a_prof, "second scan");
+				// a deep scan whenever the camera is still missing
+				ScanBuilder(settings.diagnostics, _cameras.empty(), true);
+			}
 		}
 
 		// Parts come and go while building; re-read the working cells about once a second (not on a frame
@@ -1002,14 +1021,15 @@ namespace sac
 		// The working cells may not be reachable yet when the builder first opens; retry a few times.
 		// (keeps trying every 5 s while the builder is open: the ship selection screen and slow ship
 		// loads both delay the working cell; a scan costs about 20 ms)
-		if (_autoDumped && _workCells.empty() && NowMs() - _lastCellScanMs > 5000) {
+		if (_autoDumped && !_scanJob && _workCells.empty() && NowMs() - _lastCellScanMs > 5000) {
 			++_cellRetries;
+			_lastCellScanMs = NowMs();  // (a sliced scan sets it again when it finishes)
 			Timer t(a_prof, "cell rescan");
-			ScanBuilder(false);
+			ScanBuilder(false, false, true);
 		}
 
 		// No camera, no picking or rings: keep looking (deep scans, a short hitch each, every 4 s).
-		if (_autoDumped && _cameras.empty() && _cameraRetries < 8 && NowMs() - _lastCellScanMs > 4000) {
+		if (_autoDumped && !_scanJob && _cameras.empty() && _cameraRetries < 8 && NowMs() - _lastCellScanMs > 4000) {
 			++_cameraRetries;
 			Timer t(a_prof, "camera rescan");
 			ScanCameras();
@@ -1142,7 +1162,14 @@ namespace sac
 			commands.swap(_commands);
 		}
 
+		// with diagnostics, each command type is timed on its own line of the perf report
+		static constexpr std::string_view kCommandStage[]{ "cmd panel", "cmd prev", "cmd next", "cmd pick nearest", "cmd dump",
+			"cmd camera", "cmd apply mode", "cmd sticky", "cmd click", "cmd shift", "cmd deselect", "cmd node turn", "cmd list",
+			"cmd select", "cmd pick hover", "cmd pick close" };
+		core::Profiler* const prof = Settings::Get().diagnostics ? &_prof : nullptr;
 		for (const auto& cmd : commands) {
+			const auto stage = static_cast<std::size_t>(cmd.type);
+			core::Profiler::Timer timed(prof, stage < std::size(kCommandStage) ? kCommandStage[stage] : std::string_view("cmd other"));
 			switch (cmd.type) {
 			// New angles, step, axis space or pivot from the axis panel or the rings. Angles snap to the step.
 			// When only the pivot changes, the part must not jump: where it is now is recorded first and the new
@@ -1424,7 +1451,7 @@ namespace sac
 	//   * the cells holding the ship's references (the working cells).
 	// The quick scan has a 150 ms budget; a deep scan (once, or while no camera has been found) allows
 	// 900 ms and causes one short hitch. a_verbose writes everything found to the log.
-	void Runtime::ScanBuilder(bool a_verbose, bool a_deep)
+	void Runtime::ScanBuilder(bool a_verbose, bool a_deep, bool a_sliced)
 	{
 		auto* ui = RE::UI::GetSingleton();
 		if (!ui || _builderMenu.empty()) {
@@ -1447,7 +1474,34 @@ namespace sac
 		options.budgetMs = deep ? 900.0 : 150.0;
 		options.maxObjects = deep ? 12000 : 6000;
 		const auto camerasBefore = _cameras.size();
-		const auto result = probe::ScanFrom(root, _builderMenu, options);
+		if (a_sliced) {
+			// spread over the next frames (ContinueScan), a few ms each, instead of one long stall
+			_scanJob = std::make_unique<probe::ScanJob>(root, _builderMenu, options);
+			_scanVerbose = a_verbose;
+			_scanCamerasBefore = camerasBefore;
+			_scanRoot = reinterpret_cast<std::uintptr_t>(root);
+			return;
+		}
+		FinishScanBuilder(probe::ScanFrom(root, _builderMenu, options), a_verbose, camerasBefore, reinterpret_cast<std::uintptr_t>(root));
+	}
+
+	// Steps a sliced builder scan; when it is done, its results are used as a single-frame scan's are.
+	void Runtime::ContinueScan()
+	{
+		constexpr double kSliceMs = 4.0;
+		if (!_scanJob || !_scanJob->Step(kSliceMs)) {
+			return;
+		}
+		auto job = std::move(_scanJob);
+		FinishScanBuilder(job->TakeResult(), _scanVerbose, _scanCamerasBefore, _scanRoot);
+	}
+
+	// What a builder scan found: cameras, the scene root, the working cells and the parts in them.
+	void Runtime::FinishScanBuilder(probe::ScanResult a_result, bool a_verbose, std::size_t a_camerasBefore, std::uintptr_t a_root)
+	{
+		const auto& result = a_result;
+		const auto  camerasBefore = a_camerasBefore;
+		const auto* root = reinterpret_cast<const void*>(a_root);
 		_lastCellScanMs = NowMs();
 
 		const std::uintptr_t previous = _target.ref;
@@ -2342,6 +2396,15 @@ namespace sac
 		// Everything attached further out follows this turn. Modules not yet following are taken in as
 		// they are now; if the builder holds them already turned (snapped on after an earlier turn of
 		// this module), that turn is recorded as baked so the new turn replaces it instead of adding.
+		// the selection's registry ID (followers point at it)
+		if (auto* reg = RegistryFind(_target.formID)) {
+			if (!reg->uid) {
+				reg->uid = _nextUid++;
+			}
+			_target.uid = reg->uid;
+		} else if (!_target.uid) {
+			_target.uid = _nextUid++;
+		}
 		if (!_target.panel.angles.IsZero() && _graph.contains(_target.formID)) {
 			const Affine before = ChainFor(_target.formID, true);
 			const auto   key = ModuleKey(_target.formID);
@@ -2370,6 +2433,8 @@ namespace sac
 					nt.panel.step = _step;
 					nt.panel.space = Space::kShip;
 					nt.followKey = key;
+					nt.followUid = _target.uid;
+					nt.uid = _nextUid++;
 					_registry.push_back(std::move(nt));
 					++added;
 					break;
@@ -2382,9 +2447,13 @@ namespace sac
 		if (auto* t = RegistryFind(_target.formID)) {
 			const auto pieces = t->pieces;
 			const auto follow = t->followKey;
+			const auto followUid = t->followUid;
+			const auto heldAt = t->heldAt;
 			const Mat3 bakedR = t->bakedR;
 			const Vec3 bakedT = t->bakedT;
 			*t = _target;
+			t->followUid = followUid;
+			t->heldAt = heldAt;
 			t->pieces = pieces;  // the registry's capture is the authoritative original
 			for (const auto& piece : t->pieces) {
 				if (piece.address == t->ref) {
@@ -2492,7 +2561,13 @@ namespace sac
 				}
 			}
 		}
-		// 3. modules added this session: the same main model at the same origin
+		// 3. modules added this session: the same main model at the same origin -- where the builder holds
+		//    it, or where the mod last put it (some parts come back from undo / redo still turned)
+		const Vec3 heldAt = a_t.bakedR * a_t.pivot + a_t.bakedT;
+		std::optional<Vec3> leftAt;
+		if (const auto root = std::ranges::find(a_t.pieces, a_t.ref, &Piece::address); root != a_t.pieces.end() && root->applied) {
+			leftAt = root->rotPosition;
+		}
 		for (int i = 0; i < static_cast<int>(_candidates.size()); ++i) {
 			const auto& c = _candidates[i];
 			if (c.hasPartID || !c.primary || !IsLiveReference(c.address, c.formID) ||
@@ -2500,9 +2575,26 @@ namespace sac
 				continue;
 			}
 			const auto* root = reinterpret_cast<const RE::TESObjectREFR*>(c.address);
+			const Vec3  at = FromNi(root->GetPosition());
 			if (BaseFormID(reinterpret_cast<const RE::TESObjectREFR*>(c.primary)) == a_t.primaryBaseID &&
-				(FromNi(root->GetPosition()) - (a_t.bakedR * a_t.pivot + a_t.bakedT)).Length() < 0.05f) {
+				((at - heldAt).Length() < 0.05f || (leftAt && (at - *leftAt).Length() < 0.05f))) {
 				return i;
+			}
+		}
+		// 4. modules added this session, after an undo or redo of a move: the same main model at a place
+		//    the builder held it earlier this session, and not already another entry's module (identical
+		//    parts are common: plating sets). The most recent place first.
+		for (auto h = a_t.heldAt.rbegin(); h != a_t.heldAt.rend(); ++h) {
+			for (int i = 0; i < static_cast<int>(_candidates.size()); ++i) {
+				const auto& c = _candidates[i];
+				if (c.hasPartID || !c.primary || c.formID == a_t.formID || RegistryFind(c.formID) || !IsLiveReference(c.address, c.formID) ||
+					!rtti::IsA(reinterpret_cast<const void*>(c.primary), "TESObjectREFR")) {
+					continue;
+				}
+				const Vec3 at = FromNi(reinterpret_cast<const RE::TESObjectREFR*>(c.address)->GetPosition());
+				if (BaseFormID(reinterpret_cast<const RE::TESObjectREFR*>(c.primary)) == a_t.primaryBaseID && (at - *h).Length() < 0.05f) {
+					return i;
+				}
 			}
 		}
 		return -1;
@@ -2528,6 +2620,8 @@ namespace sac
 		}
 
 		std::size_t reset = 0;
+		a_t.remadeTurned = 0;
+		a_t.redrawn = 0;
 		const auto  pieces = a_c.pieces.empty() ? std::vector<std::uintptr_t>{ a_c.address } : a_c.pieces;
 		for (const auto address : pieces) {
 			if (!rtti::IsA(reinterpret_cast<const void*>(address), "TESObjectREFR")) {
@@ -2537,6 +2631,7 @@ namespace sac
 			Piece now;
 			now.address = address;
 			now.formID = ref->GetFormID();
+			now.baseID = BaseFormID(ref);
 			now.position = FromNi(ref->GetPosition());
 			now.angle = FromNi(ref->GetAngle());
 			const auto obj = ref->Get3D();
@@ -2549,14 +2644,62 @@ namespace sac
 			// module moves its pieces every frame): shift the captured original by the same amount and
 			// leave the rotation alone. Only a piece whose orientation was reset is its new original.
 			const auto it = std::ranges::find_if(old, [&](const Piece& p) { return p.address == address && p.formID == now.formID; });
+			// The reference decides: the builder rebuilds a piece's 3D from its reference, and resets the
+			// reference when it resets the piece. So a piece whose reference still holds the angle the mod wrote
+			// is still turned, whatever its 3D shows; a 3D that no longer matches was only redrawn (from the
+			// reference, or by the builder while something is dragged) and is written again by Solve.
 			const bool turned = a_keepOriginals && it != old.end() && it->applied &&
-			                    EngineMatrixFromAngle(now.angle).MaxAbsDiff(EngineMatrixFromAngle(it->rotAngle)) < 2e-3f &&
-			                    (!it->has3D || (now.has3D && now.worldRotate.MaxAbsDiff(it->rotWorldRotate) < 2e-3f));
+			                    EngineMatrixFromAngle(now.angle).MaxAbsDiff(EngineMatrixFromAngle(it->rotAngle)) < 2e-3f;
+			if (turned && it->has3D && (!now.has3D || now.worldRotate.MaxAbsDiff(it->rotWorldRotate) >= 2e-3f)) {
+				++a_t.redrawn;
+			}
+			// A new reference: the builder remade the piece (undo and redo remake the whole ship). Usually it
+			// remakes it as it holds it, unturned. But some parts (e.g. those of mods that place their pieces
+			// in their own way) come back exactly as the mod left them, turn included; taking that as the
+			// original would turn them a second time. A remade piece of the same kind sitting just where, and
+			// just how, the mod last put one of this module's pieces is that piece, still turned: it keeps
+			// that piece's original.
+			auto remade = old.end();
+			if (a_keepOriginals && it == old.end()) {
+				remade = std::ranges::find_if(old, [&](const Piece& p) {
+					return p.applied && !p.claimed && p.baseID && p.baseID == now.baseID &&
+					       (now.position - p.rotPosition).Length() < 0.02f &&
+					       EngineMatrixFromAngle(now.angle).MaxAbsDiff(EngineMatrixFromAngle(p.rotAngle)) < 2e-3f;
+				});
+			}
+			if (remade != old.end()) {
+				remade->claimed = true;
+				Piece kept = *remade;
+				kept.address = address;
+				kept.formID = now.formID;
+				kept.claimed = false;
+				kept.rotPosition = now.position;
+				kept.rotAngle = now.angle;
+				if (kept.has3D && now.has3D) {
+					// the turn the mod gave the old 3D, carried to the new 3D (ApplyTransform writes original * R^T,
+					// so the original is what is there now * R, and R = written^T * original from the old piece)
+					kept.worldRotate = now.worldRotate * remade->rotWorldRotate.Transposed() * remade->worldRotate;
+					// ApplyTransform keeps the 3D a fixed way off the reference (both get the module's shift); keep
+					// the remade 3D's own offset from its reference, which need not match the old one's
+					kept.worldTranslate = kept.position + (now.worldTranslate - now.position);
+					kept.rotWorldRotate = now.worldRotate;
+					kept.rotWorldTranslate = now.worldTranslate;
+				} else {
+					kept.has3D = now.has3D;
+					kept.worldRotate = now.worldRotate;
+					kept.worldTranslate = now.worldTranslate;
+					kept.rotWorldRotate = now.worldRotate;
+					kept.rotWorldTranslate = now.worldTranslate;
+				}
+				a_t.pieces.push_back(kept);
+				++a_t.remadeTurned;
+				continue;
+			}
 			if (turned) {
 				Piece kept = *it;
 				kept.position = kept.position + (now.position - it->rotPosition);
 				kept.rotPosition = now.position;
-				if (kept.has3D) {
+				if (kept.has3D && now.has3D) {
 					kept.worldTranslate = kept.worldTranslate + (now.worldTranslate - it->rotWorldTranslate);
 					kept.rotWorldTranslate = now.worldTranslate;
 				}
@@ -2622,6 +2765,14 @@ namespace sac
 				a_t.originalAngle = piece.angle;
 			}
 		}
+		// where the builder holds it now, added to where it has held it before (FindModule)
+		const Vec3 held = a_t.bakedR * a_t.pivot + a_t.bakedT;
+		if (std::ranges::none_of(a_t.heldAt, [&](const Vec3& p) { return (p - held).Length() < 0.02f; })) {
+			a_t.heldAt.push_back(held);
+			if (a_t.heldAt.size() > 32) {
+				a_t.heldAt.erase(a_t.heldAt.begin());
+			}
+		}
 		if (auto* obj = TargetObject(); obj && &a_t == &_target) {
 			a_t.originalLocal = FromNi(obj->local.rotate);
 		}
@@ -2685,9 +2836,26 @@ namespace sac
 	void Runtime::RememberRotation(const Target& a_t)
 	{
 		if (auto* t = RegistryFind(a_t.formID)) {
+			const auto uid = t->uid;
+			const auto followUid = t->followUid;
+			auto       heldAt = t->heldAt;
 			*t = a_t;
+			if (!t->uid) {
+				t->uid = uid ? uid : _nextUid++;
+			}
+			if (!t->followUid) {
+				t->followUid = followUid;
+			}
+			for (const auto& p : heldAt) {  // keep every place it was held
+				if (std::ranges::none_of(t->heldAt, [&](const Vec3& q) { return (q - p).Length() < 0.02f; })) {
+					t->heldAt.push_back(p);
+				}
+			}
 		} else {
 			_registry.push_back(a_t);
+			if (!_registry.back().uid) {
+				_registry.back().uid = _nextUid++;
+			}
 		}
 		_solveDirty = true;
 	}
@@ -2704,6 +2872,16 @@ namespace sac
 			return;
 		}
 		_lastMaintainMs = NowMs();
+		if (BuilderRebuilding()) {
+			_wasRebuilding = true;
+			return;  // the ship is being remade: capture once it has settled
+		}
+		if (_wasRebuilding) {
+			// undo, redo (or a reload): once the new parts are collected, the layout's own turns come back
+			_wasRebuilding = false;
+			_restorePending = true;
+			_rebuildEndedMs = NowMs();
+		}
 		bool changed = _solveDirty;
 		for (auto& t : _registry) {
 			const int index = FindModule(t);
@@ -2725,20 +2903,261 @@ namespace sac
 			const bool wasAbsent = !t.present;
 			t.present = true;
 			const auto reset = CaptureModule(t, _candidates[index], true);
-			if (reset > 0 || wasAbsent) {
+			// (remade pieces have new addresses, which the snap patches must learn: re-solve for those too)
+			if (reset > 0 || wasAbsent || t.remadeTurned > 0 || t.redrawn > 0) {
 				changed = true;
 				static std::unordered_map<std::uint32_t, std::uint64_t> lastNote;
 				if (!t.panel.angles.IsZero() && (wasAbsent || reset > 1 || NowMs() - lastNote[t.formID] > 2000)) {
 					lastNote[t.formID] = NowMs();
-					Note(std::format("Kept the rotation of {} after a builder change ({} pieces reset{})", t.label, reset,
+					Note(std::format("Kept the rotation of {} after a builder change ({} pieces reset{}{}{})", t.label, reset,
+						t.remadeTurned ? std::format(", {} remade still turned", t.remadeTurned) : std::string(),
+						t.redrawn ? std::format(", {} redrawn", t.redrawn) : std::string(),
 						wasAbsent ? ", module back" : ""));
 				}
 			}
 		}
 		AdoptVariants();
+		FollowHistory();
 		changed = changed || _solveDirty;
 		if (changed && !_registry.empty()) {
 			Solve();
+		}
+	}
+
+	// =====================================================================================================
+	// Undo and redo: the mod's changes follow the builder's history
+	// =====================================================================================================
+	//
+	// The builder's undo and redo remake the whole ship as it was at that step. They know nothing of what
+	// the mod did, so on their own they would leave every turn, shift and turned node as it is now. The mod
+	// therefore remembers, for every layout of the ship seen this session (which parts, and where the
+	// builder holds them), the turns, shifts and turned nodes the ship had while it looked like that. When
+	// undo or redo brings a layout back, its state is put back with it. The latest state seen at a layout
+	// is the one kept, so a turn made after the last builder action goes away with an undo of that action
+	// and comes back with its redo.
+
+	namespace
+	{
+		// The same turn, shift and turned nodes (what a player would see as "the same").
+		template <class NodeTurns>
+		bool SameEdits(const PanelState& a, Vec3 a_off, const NodeTurns& a_nodes, const PanelState& b, Vec3 b_off, const NodeTurns& b_nodes)
+		{
+			if (!(a.angles == b.angles) || a.space != b.space || a.pivotCentre != b.pivotCentre || a.pivotNode != b.pivotNode ||
+				(a_off - b_off).Length() > 1e-5f || a_nodes.size() != b_nodes.size()) {
+				return false;
+			}
+			for (std::size_t i = 0; i < a_nodes.size(); ++i) {
+				if (a_nodes[i].node != b_nodes[i].node || a_nodes[i].pieceBase != b_nodes[i].pieceBase || !(a_nodes[i].angles == b_nodes[i].angles)) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		template <class States>
+		bool SameStates(const States& a, const States& b)
+		{
+			if (a.size() != b.size()) {
+				return false;
+			}
+			for (std::size_t i = 0; i < a.size(); ++i) {
+				if (a[i].key != b[i].key || !SameEdits(a[i].panel, a[i].offset, a[i].nodeTurns, b[i].panel, b[i].offset, b[i].nodeTurns)) {
+					return false;
+				}
+			}
+			return true;
+		}
+	}
+
+	// A part's identity across the builder remaking it: its blueprint Part ID, or (for a part added since
+	// the last Save & Exit, which has none yet) its main model and where the builder holds its root, to 5 cm.
+	std::string Runtime::ModuleKeyFor(const Candidate& a_c) const
+	{
+		std::uint32_t base = 0;
+		if (a_c.primary && rtti::IsA(reinterpret_cast<const void*>(a_c.primary), "TESObjectREFR")) {
+			base = BaseFormID(reinterpret_cast<const RE::TESObjectREFR*>(a_c.primary));
+		}
+		if (a_c.hasPartID) {
+			return std::format("P{:08X}/{:08X}", a_c.partID, base);
+		}
+		Vec3 at;
+		if (const auto* t = RegistryFind(a_c.formID); t && t->captured) {
+			at = t->pivot;  // as the builder holds it (the mod may have moved it)
+		} else if (rtti::IsA(reinterpret_cast<const void*>(a_c.address), "TESObjectREFR")) {
+			at = FromNi(reinterpret_cast<const RE::TESObjectREFR*>(a_c.address)->GetPosition());
+		} else {
+			return {};
+		}
+		const auto q = [](float v) { return static_cast<long>(std::lround(v * 20.0f)); };
+		return std::format("B{:08X}@{},{},{}", base, q(at.x), q(at.y), q(at.z));
+	}
+
+	// The ship's layout as the builder holds it: every part's identity and the builder's own placement of
+	// its root (not the mod's), to 5 cm. Nothing while a part is gone or half made.
+	std::optional<std::uint64_t> Runtime::LayoutFingerprint() const
+	{
+		std::vector<std::string> keys;
+		for (const auto& c : _candidates) {
+			if (c.isNode) {
+				continue;
+			}
+			if (!IsLiveReference(c.address, c.formID)) {
+				return std::nullopt;
+			}
+			auto key = ModuleKeyFor(c);
+			if (key.empty()) {
+				return std::nullopt;
+			}
+			if (c.hasPartID) {  // a Part ID stays through moves: add where the builder holds it
+				Vec3 at;
+				if (const auto* t = RegistryFind(c.formID); t && t->captured) {
+					at = t->pivot;
+				} else {
+					at = FromNi(reinterpret_cast<const RE::TESObjectREFR*>(c.address)->GetPosition());
+				}
+				const auto q = [](float v) { return static_cast<long>(std::lround(v * 20.0f)); };
+				key += std::format("@{},{},{}", q(at.x), q(at.y), q(at.z));
+			}
+			keys.push_back(std::move(key));
+		}
+		if (keys.empty()) {
+			return std::nullopt;
+		}
+		std::ranges::sort(keys);
+		std::uint64_t h = 1469598103934665603ull;
+		for (const auto& k : keys) {
+			for (const char ch : k) {
+				h = (h ^ static_cast<unsigned char>(ch)) * 1099511628211ull;
+			}
+			h = (h ^ 0xFF) * 1099511628211ull;
+		}
+		return h;
+	}
+
+	// The mod's own changes on the ship now: every part with a turn, shift or turned node of its own (parts
+	// that only follow a turned part are left out: they follow again by themselves).
+	std::vector<Runtime::ModuleState> Runtime::CurrentModState() const
+	{
+		std::vector<ModuleState> out;
+		for (const auto& c : _candidates) {
+			if (c.isNode) {
+				continue;
+			}
+			const Target* t = _target.captured && _target.formID == c.formID ? &_target : RegistryFind(c.formID);
+			if (!t || !t->present || (t->panel.angles.IsZero() && t->offset.Length() < 1e-4f && t->nodeTurns.empty())) {
+				continue;
+			}
+			out.push_back({ ModuleKeyFor(c), t->panel, t->offset, t->nodeTurns });
+		}
+		std::ranges::sort(out, {}, &ModuleState::key);
+		return out;
+	}
+
+	// Puts a remembered state back: parts in it get its turn, shift and turned nodes; parts the mod has
+	// changed that are not in it go back to none. Solve then places everything.
+	void Runtime::RestoreModState(const std::vector<ModuleState>& a_state)
+	{
+		std::unordered_map<std::string, const ModuleState*> wanted;
+		for (const auto& m : a_state) {
+			wanted[m.key] = &m;
+		}
+		std::size_t changed = 0;
+		const auto  put = [&](Target& t, const ModuleState* m) {
+            const PanelState before = t.panel;
+            const Vec3       offset = t.offset;
+            const auto       nodes = t.nodeTurns;
+            const bool       restricted = t.panel.restricted;
+            if (m) {
+                t.panel = m->panel;
+                t.panel.restricted = restricted;
+                t.offset = m->offset;
+                t.nodeTurns = m->nodeTurns;
+            } else {
+                t.panel.angles = {};
+                t.offset = {};
+                t.nodeTurns.clear();
+            }
+            if (!SameEdits(t.panel, t.offset, t.nodeTurns, before, offset, nodes)) {
+                ++changed;
+                t.hingeKnown = false;
+            }
+		};
+		std::unordered_set<std::string> done;
+		for (const auto& c : _candidates) {
+			if (c.isNode) {
+				continue;
+			}
+			const auto key = ModuleKeyFor(c);
+			const auto it = wanted.find(key);
+			const ModuleState* m = it == wanted.end() ? nullptr : it->second;
+			if (auto* t = RegistryFind(c.formID)) {
+				if (!m && !t->followKey.empty() && t->panel.angles.IsZero() && t->offset.Length() < 1e-4f && t->nodeTurns.empty()) {
+					continue;  // only following another part: it follows again by itself
+				}
+				put(*t, m);
+				done.insert(key);
+				if (_target.captured && _target.formID == t->formID) {
+					_target.panel = t->panel;
+					_target.offset = t->offset;
+					_target.nodeTurns = t->nodeTurns;
+					_target.hingeKnown = false;
+				}
+			} else if (m) {
+				// a part the mod has not touched since the builder remade it: take it on, then give it its state
+				Target taken;
+				CaptureModule(taken, c, false);
+				taken.captured = true;
+				put(taken, m);
+				RememberRotation(taken);
+				done.insert(key);
+				if (_target.captured && _target.formID == c.formID) {
+					_target = taken;
+				}
+			}
+		}
+		_solveDirty = true;
+		if (changed) {
+			Note(std::format("Undo / redo: {} part{} back to their turns, shifts and nodes at this step", changed, changed == 1 ? "" : "s"));
+		}
+	}
+
+	// Each maintenance pass: remembers the mod's state under the ship's current layout, or, right after
+	// undo / redo (once the remade parts have been collected), puts back the state that layout had.
+	void Runtime::FollowHistory()
+	{
+		constexpr std::size_t kMaxLayouts = 300;
+		if (_candidates.empty()) {
+			return;
+		}
+		if (_restorePending) {
+			if (_lastPartsMs <= _rebuildEndedMs) {
+				return;  // the parts list still names the old references
+			}
+			const auto fp = LayoutFingerprint();
+			if (!fp) {
+				return;
+			}
+			_restorePending = false;
+			if (const auto it = _history.find(*fp); it != _history.end()) {
+				if (!SameStates(it->second, CurrentModState())) {
+					RestoreModState(it->second);
+				}
+			}
+			return;  // remembered from the next pass on
+		}
+		const auto fp = LayoutFingerprint();
+		if (!fp) {
+			return;
+		}
+		auto state = CurrentModState();
+		auto [it, fresh] = _history.try_emplace(*fp);
+		it->second = std::move(state);
+		if (fresh) {
+			_historyOrder.push_back(*fp);
+			if (_historyOrder.size() > kMaxLayouts) {
+				_history.erase(_historyOrder.front());
+				_historyOrder.pop_front();
+			}
 		}
 	}
 
@@ -4706,6 +5125,10 @@ namespace sac
 			if (_target.captured && !_target.isNode && _target.formID == nt.formID) {
 				_target = nt;  // already selected: the selection's copy must carry these, or the next change drops them
 			}
+			nt.uid = _nextUid++;
+			if (_target.captured && !_target.isNode && _target.formID == nt.formID) {
+				_target.uid = nt.uid;
+			}
 			_registry.push_back(std::move(nt));
 			added = true;
 		}
@@ -4781,9 +5204,17 @@ namespace sac
 			snap::SetNodeUse({});
 			return;
 		}
-		// where each piece's node is now
-		std::unordered_map<std::uint64_t, Vec3>                          where;  // piece form ID << 32 | node
-		std::vector<std::tuple<std::uintptr_t, std::uint32_t, std::uint32_t, std::uint32_t>> turnedNodes;  // piece, form, node, module
+		const auto key = [](std::uint32_t a_piece, std::uint32_t a_node) { return (std::uint64_t(a_piece) << 32) | a_node; };
+		// Only two kinds of node matter: the live nodes of turned or shifted modules, and the nodes the game
+		// links them to. Their positions are worked out on demand (the old version placed every node of every
+		// piece of the ship, every 300 ms).
+		struct PieceInfo
+		{
+			std::uintptr_t address;
+			const Target*  t;
+		};
+		std::unordered_map<std::uint32_t, PieceInfo> pieces;  // piece form ID -> where it is, and its module's state
+		std::vector<std::tuple<std::uintptr_t, std::uint32_t, std::uint32_t>> turnedNodes;  // piece, form, node
 		for (const auto& c : _candidates) {
 			if (c.isNode) {
 				continue;
@@ -4793,43 +5224,66 @@ namespace sac
 				if (!rtti::IsA(reinterpret_cast<const void*>(piece), "TESObjectREFR")) {
 					continue;
 				}
-				const auto* ref = reinterpret_cast<const RE::TESObjectREFR*>(piece);
-				const auto  formID = ref->GetFormID();
+				const auto formID = reinterpret_cast<const RE::TESObjectREFR*>(piece)->GetFormID();
 				if (!IsLiveReference(piece, formID)) {
 					continue;
 				}
-				auto [pos, w] = PiecePlacement(ref);
-				if (t) {
-					pos = pos - t->offset;  // a shifted model's nodes stay where they were
-				}
-				for (const auto& [id, n] : NodesOf(piece)) {
-					where[(std::uint64_t(formID) << 32) | id] = pos + w * GameNodePosition(piece, id).value_or(n.position);
-					if (t && t->present && IsActiveNode(formID, id)) {
-						turnedNodes.emplace_back(piece, formID, id, c.formID);
+				pieces[formID] = { piece, t };
+				if (t && t->present) {
+					for (const auto& [id, n] : NodesOf(piece)) {
+						if (IsActiveNode(formID, id)) {
+							turnedNodes.emplace_back(piece, formID, id);
+						}
 					}
 				}
 			}
 		}
-		const auto at = [&](std::uint32_t a_piece, std::uint32_t a_node) -> std::optional<Vec3> {
-			const auto it = where.find((std::uint64_t(a_piece) << 32) | a_node);
-			return it == where.end() ? std::nullopt : std::optional<Vec3>(it->second);
+		// links indexed both ways: (piece, node) -> the (piece, node) at the other end
+		std::unordered_multimap<std::uint64_t, std::uint64_t> partners;
+		partners.reserve(_rawLinks.size() * 2);
+		for (const auto& l : _rawLinks) {
+			partners.emplace(key(l.fromPiece, l.mine), key(l.toPiece, l.theirs));
+			partners.emplace(key(l.toPiece, l.theirs), key(l.fromPiece, l.mine));
+		}
+		std::unordered_map<std::uint64_t, std::optional<Vec3>> where;  // memo
+		const auto at = [&](std::uint64_t a_key) -> std::optional<Vec3> {
+			if (const auto it = where.find(a_key); it != where.end()) {
+				return it->second;
+			}
+			std::optional<Vec3> out;
+			const auto pieceID = static_cast<std::uint32_t>(a_key >> 32);
+			const auto node = static_cast<std::uint32_t>(a_key & 0xFFFFFFFF);
+			if (const auto p = pieces.find(pieceID); p != pieces.end()) {
+				const auto* ref = reinterpret_cast<const RE::TESObjectREFR*>(p->second.address);
+				auto [pos, w] = PiecePlacement(ref);
+				if (p->second.t) {
+					pos = pos - p->second.t->offset;  // a shifted model's nodes stay where they were
+				}
+				auto local = GameNodePosition(p->second.address, node);
+				if (!local) {
+					const auto& nodes = NodesOf(p->second.address);
+					if (const auto n = nodes.find(node); n != nodes.end()) {
+						local = n->second.position;
+					}
+				}
+				if (local) {
+					out = pos + w * *local;
+				}
+			}
+			where.emplace(a_key, out);
+			return out;
 		};
 		std::vector<snap::NodeUse> use;
-		for (const auto& [piece, formID, node, module] : turnedNodes) {
-			const auto here = at(formID, node);
+		use.reserve(turnedNodes.size());
+		for (const auto& [piece, formID, node] : turnedNodes) {
+			const auto k = key(formID, node);
+			const auto here = at(k);
 			bool       taken = false;
-			for (const auto& l : _rawLinks) {
-				std::optional<Vec3> other;
-				if (l.fromPiece == formID && l.mine == node) {
-					other = at(l.toPiece, l.theirs);
-				} else if (l.toPiece == formID && l.theirs == node) {
-					other = at(l.fromPiece, l.mine);
-				} else {
-					continue;
-				}
-				if (here && other && (*here - *other).Length() < 0.5f) {
-					taken = true;
-					break;
+			if (here) {
+				const auto [lo, hi] = partners.equal_range(k);
+				for (auto it = lo; it != hi && !taken; ++it) {
+					const auto other = at(it->second);
+					taken = other && (*here - *other).Length() < 0.5f;
 				}
 			}
 			use.push_back({ piece, formID, node, taken });
@@ -5168,7 +5622,7 @@ namespace sac
 			}
 			int depth = 0;
 			for (const Target* cur = &t; cur && !cur->followKey.empty() && depth < 64; ++depth) {
-				cur = RegistryByKey(cur->followKey);
+				cur = Leader(*cur);
 			}
 			order.emplace_back(depth, t.formID);
 		}
@@ -5311,6 +5765,19 @@ namespace sac
 	}
 
 	// The registry entry a follow key names (see ModuleKey), or nullptr.
+	const Runtime::Target* Runtime::Leader(const Target& a_t) const
+	{
+		if (a_t.followUid) {
+			for (const auto& t : _registry) {
+				if (t.uid == a_t.followUid) {
+					return &t;
+				}
+			}
+			return nullptr;
+		}
+		return RegistryByKey(a_t.followKey);
+	}
+
 	const Runtime::Target* Runtime::RegistryByKey(const std::string& a_key) const
 	{
 		if (a_key.empty()) {
@@ -5334,7 +5801,7 @@ namespace sac
 			chain.push_back(t);
 		}
 		for (const Target* cur = t; cur && !cur->followKey.empty() && chain.size() < 64;) {
-			cur = RegistryByKey(cur->followKey);
+			cur = Leader(*cur);
 			if (cur) {
 				chain.push_back(cur);
 			}
@@ -5677,6 +6144,9 @@ namespace sac
 		bool adopted = false;
 		const std::size_t count = _registry.size();
 		for (std::size_t i = 0; i < count; ++i) {
+			if (!_registry[i].uid) {
+				_registry[i].uid = _nextUid++;
+			}
 			const auto t = _registry[i];  // copy: the registry grows below
 			if (t.panel.angles.IsZero() || !t.neighborsKnown || !_graph.contains(t.formID)) {
 				continue;
@@ -5747,6 +6217,8 @@ namespace sac
 					nt.panel.step = _step;
 					nt.panel.space = Space::kShip;
 					nt.followKey = key;
+					nt.followUid = t.uid;
+					nt.uid = _nextUid++;
 					REX::INFO("{} was snapped onto turned {}: it follows the turn", nt.label, t.label);
 					_registry.push_back(std::move(nt));
 					adopted = true;
@@ -5859,7 +6331,8 @@ namespace sac
 					}
 				}
 			}
-			if (Settings::Get().showDebugOverlay) {  // numbered part markers
+			if (Settings::Get().showDebugOverlay) {  // numbered part markers, and nodes the model check found off
+				s.nodeMismatches = _nodeMismatches;
 				const std::size_t limit = std::min<std::size_t>(_candidates.size(), 96);
 				s.candidates.reserve(limit);
 				for (std::size_t i = 0; i < limit; ++i) {
@@ -6038,6 +6511,7 @@ namespace sac
 	// last check.
 	void Runtime::CheckModel()
 	{
+		_nodeMismatches.clear();
 		std::map<std::string, std::string> issues;
 		std::size_t                        nodesChecked = 0, piecesChecked = 0, noSnapView = 0;
 		for (const auto& part : _model.parts) {
@@ -6072,6 +6546,9 @@ namespace sac
 					const float       gap = (*at - n.world).Length();
 					const Vec3        snapFacing = *ahead - *at;
 					const float       turn = geom::AngleDeg(snapFacing, n.worldFacing);
+					if (gap > 0.05f || turn > 1.0f) {
+						_nodeMismatches.push_back(n.world);  // a red mark on the debug overlay
+					}
 					if (gap > 0.01f || turn > 1.0f) {
 						issues[key] = std::format("{} node {}: model at ({:.2f} {:.2f} {:.2f}) facing {}; snap code at ({:.2f} {:.2f} {:.2f}) facing {} ({:.3f} m, {:.1f} deg apart)",
 							where, n.id, n.world.x, n.world.y, n.world.z, DirName(n.worldFacing), at->x, at->y, at->z, DirName(snapFacing), gap, turn);
@@ -6397,6 +6874,64 @@ namespace sac
 		if (Settings::Get().diagnostics) {
 			REX::INFO("Builder selection {} not matched to a module yet", [&] { std::string l; for (const int i : *sel) { l += std::format(" {}", i); } return l; }());
 		}
+	}
+
+	// True while the builder is remaking the ship (undo, redo, a reload of the blueprint). Undo and redo
+	// rebuild every part: first the old references are reset and the table emptied, a few hundred ms later
+	// the new ones appear. Capturing turns in between picks up half torn-down parts and then has to do it all
+	// again. The sign: the table's size changes, or at least half its entries (and at least 4) now hold
+	// different references than 50 ms ago. Dragging one part changes one entry, so it does not count.
+	// Captures wait until the table has been still for kSettleMs.
+	bool Runtime::BuilderRebuilding()
+	{
+		constexpr std::uint64_t kSettleMs = 250;
+		Vec mods{};
+		std::vector<std::uint32_t> now;
+		if (_snapModules && ReadVec(_snapModules + 0xA30, 0x1E0, 4000, mods)) {
+			now.reserve((mods.end - mods.begin) / 0x1E0);
+			for (auto e = mods.begin; e < mods.end; e += 0x1E0) {
+				Vec           pieces{};
+				std::uint32_t handle = 0;
+				if (!ReadVec(e + 0x148, 16, 5000, pieces) || pieces.begin == pieces.end || !rtti::SafeCopy(pieces.begin, &handle, 4)) {
+					handle = 0;
+				}
+				now.push_back(handle);
+			}
+		}
+		if (!now.empty() && !_tableHandles.empty()) {
+			std::size_t changed = 0;
+			const std::size_t n = std::min(now.size(), _tableHandles.size());
+			for (std::size_t i = 0; i < n; ++i) {
+				changed += now[i] != _tableHandles[i] ? 1 : 0;
+			}
+			const auto zeroes = static_cast<std::size_t>(std::ranges::count(now, 0u));
+			const bool rebuilt = std::max(now.size(), _tableHandles.size()) - n > 1 || (changed >= 4 && changed * 2 >= n) ||
+			                     zeroes * 2 >= now.size();
+			if (rebuilt) {
+				if (NowMs() >= _rebuildSettleUntil && !_rebuildWaitingForParts) {
+					_rebuildSeenMs = NowMs();
+					if (Settings::Get().diagnostics) {
+						REX::INFO("Builder is rebuilding the ship ({} of {} table entries changed); turns are re-captured once it settles", changed, n);
+					}
+				}
+				_rebuildSettleUntil = NowMs() + kSettleMs;
+				_rebuildWaitingForParts = true;
+			}
+		}
+		_tableHandles = std::move(now);
+		if (NowMs() < _rebuildSettleUntil) {
+			return true;
+		}
+		// still settled: also wait for the parts list to be read again (until then it names the old,
+		// half torn-down references), but never more than 3 s
+		if (_rebuildWaitingForParts) {
+			if (_lastPartsMs > _rebuildSettleUntil - kSettleMs || NowMs() - _rebuildSeenMs > 3000) {
+				_rebuildWaitingForParts = false;
+			} else {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// Number of entries in the builder's part table (0 while it is not known).

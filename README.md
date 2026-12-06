@@ -12,6 +12,11 @@ An SFSE plugin for Starfield that adds the tools the ship builder is missing:
 - **Part selection.** Right-click to list every part under the cursor. Each part is highlighted in
   its row's colour, and you pick one from the list.
 - **Deck step.** Set how far R / F move up and down.
+- **Exact angles, copy and paste** in the axis window: type an angle, or copy a part's turn and shift
+  onto another.
+- **Axis locks.** A padlock on each turn and shift axis keeps that value fixed while you change the others.
+- **Undo and redo that know about turns.** The builder's own undo and redo bring back each part's turn,
+  shift and turned nodes as they were at that step.
 
 Turns survive Save & Exit, because the game saves them itself. Shifts and node rotations are kept in
 a small file next to each save.

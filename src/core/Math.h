@@ -9,6 +9,7 @@
 //   * "Ship" space:  local' = Roff * original   (axes follow the ship)
 //     "Local" space: local' = original * Roff   (axes follow the part)
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -228,18 +229,27 @@ namespace sac
 	// Decomposes M = Rx(x) * Ry(y) * Rz(z) into radians (x, y, z). Same convention as
 	// NiMatrix3::ToEulerAnglesXYZ in CommonLibSSE; written here because the Starfield address for the
 	// engine version of this function is not mapped for 1.16.244.
+	// Exact near y = +-90 deg too: some mods place pieces pitched just short of 90 deg (Antares Supra has
+	// hundreds at 89.75 deg). Snapping those to the gimbal-lock branch (as a plain asin test does) lost up
+	// to 0.25 deg, so the angle written to a reference no longer matched its 3D; when the builder later
+	// rebuilt the 3D from the reference, the piece looked reset and was turned a second time. So: y from
+	// atan2 (accurate at any pitch), and x and z from atan2 of the scaled terms, which stay accurate until
+	// the pitch is truly 90 deg; only then is x + z (or x - z) all that is defined.
 	[[nodiscard]] inline Vec3 EulerXYZFromMatrix(const Mat3& a_m) noexcept
 	{
-		const float s = a_m.m[0][2];
-		if (s < 0.99999f) {
-			if (s > -0.99999f) {
-				return { std::atan2(-a_m.m[1][2], a_m.m[2][2]), std::asin(s), std::atan2(-a_m.m[0][1], a_m.m[0][0]) };
-			}
-			// y = -90 deg: only x + z is defined; put it all in x.
-			return { -std::atan2(a_m.m[1][0], a_m.m[1][1]), -kPi * 0.5f, 0.0f };
+		const double s = std::clamp(static_cast<double>(a_m.m[0][2]), -1.0, 1.0);
+		const double c = std::hypot(static_cast<double>(a_m.m[0][0]), static_cast<double>(a_m.m[0][1]));
+		const double y = std::atan2(s, c);
+		if (c > 1e-6) {
+			return { static_cast<float>(std::atan2(-static_cast<double>(a_m.m[1][2]), static_cast<double>(a_m.m[2][2]))),
+				static_cast<float>(y),
+				static_cast<float>(std::atan2(-static_cast<double>(a_m.m[0][1]), static_cast<double>(a_m.m[0][0]))) };
 		}
-		// y = +90 deg: only x - z is defined; put it all in x.
-		return { std::atan2(a_m.m[1][0], a_m.m[1][1]), kPi * 0.5f, 0.0f };
+		// truly at y = +-90 deg: put it all in x
+		if (s > 0.0) {
+			return { std::atan2(a_m.m[1][0], a_m.m[1][1]), kPi * 0.5f, 0.0f };
+		}
+		return { -std::atan2(a_m.m[1][0], a_m.m[1][1]), -kPi * 0.5f, 0.0f };
 	}
 
 	[[nodiscard]] inline Mat3 MatrixFromEulerXYZ(Vec3 a_rad) noexcept

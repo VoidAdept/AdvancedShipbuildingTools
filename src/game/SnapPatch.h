@@ -123,6 +123,15 @@ namespace sac::snap
 	// Measurements in the snap hooks (type-check log, counts, placement log): off unless diagnostics.
 	void SetDiagnostics(bool a_on) noexcept;
 
+	// Experimental: with a_on, the builder's "may these two node types mate?" answers yes for every pair,
+	// so any attachment node connects to any other (equipment, top, bottom and side nodes alike) and only
+	// the snap distance decides. Needs the pair-search patch (AnyNodeTypeAvailable).
+	void SetAnyNodeType(bool a_on) noexcept;
+	[[nodiscard]] bool AnyNodeTypeAvailable() noexcept;
+	// Whether the ship builder is open: "any node type" reaches the game's other node type checks (the
+	// add-part menu's list of parts that fit a node) only while it is.
+	void SetBuilderOpen(bool a_open) noexcept;
+
 	// Where the game's snap code puts a node of a reference (node position in the piece's frame): the
 	// reference's position and rotation as the snap code reads them, with this patch's corrections.
 	// Empty if the rotation lookup is not available.

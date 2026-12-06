@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.2.0
+
+New in the axis window:
+- **Type an exact angle.** Click an X / Y / Z value, type the angle (a minus key flips the sign), Enter
+  applies it, Esc cancels. While typing, keys go to the box, not the builder.
+- **Copy / Paste** a part's turn, pivot and shift onto another part.
+- **Padlocks** at the end of each X / Y / Z row, in the axis window (turn) and the position window
+  (shift). A locked axis keeps its value: its ring and shift arrow on the part are hidden, its row's arrows
+  and value box do nothing, and keys, typed angles, Reset and Paste leave it alone. The locks apply to
+  whichever part is selected and are kept between sessions.
+
+Undo and redo:
+- The builder's own undo and redo now bring back the mod's turns, shifts and turned nodes as they were
+  at that step. The mod remembers them for every layout of the ship seen in the session; a turn made
+  after the last builder action goes with an undo of that action and comes back with its redo.
+
+Fixes:
+- Parts with pieces pitched just short of 90° (Antares Supra places hundreds at 89.75°) no longer get
+  turned twice after an undo / redo nearby. The angle written to each piece is now exact at any pitch.
+- A piece is judged "still turned" by its reference alone. A 3D that was only redrawn is written again
+  instead of being taken as the part's new starting point.
+- Parts placed this session (no Part ID yet, e.g. Antares Supra plating and adapter nodes) are found
+  again after an undo / redo that moved them: the mod remembers every place the builder held them.
+  Parts that follow a turned part keep following it by its registry entry, not by its position, so
+  undoing a move of the turned part no longer drops the turn of everything attached to it.
+- Turns are re-captured once the builder has finished remaking the ship after an undo / redo, not
+  half-way through it (which captured every turned part twice).
+
+Faster:
+- Class checks on game objects are cached: scans, part collection and the snap graph do far less work.
+- The start-up scans run a few milliseconds per frame instead of stalling one frame (up to 1 s before).
+- The every-300 ms node check only places the nodes it needs (it used to place every node on the ship).
+- Co-save files are written on a worker thread, so a save does not wait on the disk (quitting to the
+  desktop still writes before the game exits).
+
+Experimental:
+- **Any attachment type connects** (settings page, the overlay's Experimental window under "Attachment
+  Rules", or [Experimental] bAnyNodeType): every attachment node mates with every other, whatever its
+  type (equipment nodes, top, bottom and side nodes alike). Only the snap distance is checked. The
+  add-part menu's list of parts that fit a node follows the same rule while the builder is open.
+
+Robustness:
+- A self-test at load writes one line saying which features are on for this game version. The settings
+  page lists them, and the axis window says when any are off.
+- [Snap] fDistanceScale and fAngleTolerance in the INI (and the settings page): how far apart nodes may
+  be to snap, and how far a turned node's facing may differ and still snap like the original.
+- With diagnostics and the debug overlay on, nodes where the snap code and the drawn model disagree by
+  more than 5 cm get a red ring, and each command type gets its own line in the timing summary.
+
 ## 0.1.1
 
 - New key (H by default, changeable in the settings) shows or hides the rotation and offset controls:

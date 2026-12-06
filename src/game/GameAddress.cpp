@@ -1,4 +1,5 @@
 #include "game/GameAddress.h"
+#include "game/Status.h"
 
 #include <fstream>
 
@@ -177,5 +178,7 @@ namespace sac::game
 		REX::INFO("Game {}{}: {} of {} addresses found through the Address Library", r.version,
 			r.reference ? " (the version the mod was made on)" : " (not the version the mod was made on: every patch is checked before use)",
 			found, std::size(kTable));
+		status::Set("Game addresses", found == std::size(kTable),
+			std::format("{} of {} found for game {}{}", found, std::size(kTable), r.version, r.reference ? "" : ", not the version the mod was made on"));
 	}
 }

@@ -32,6 +32,7 @@
 #include "game/SnapPatch.h"
 #include "game/GameAddress.h"
 #include "ui/Overlay.h"
+#include "game/Status.h"
 
 namespace
 {
@@ -47,10 +48,15 @@ namespace
 			// point that is independent of plugin load order.
 			if (!sac::ui::Register()) {
 				REX::WARN("Running without SFSE Menu Framework: no rings or panel will be shown");
+				sac::status::Set("Overlay (SFSE Menu Framework)", false, "SFSE Menu Framework not found");
+			} else {
+				sac::status::Set("Overlay (SFSE Menu Framework)", true);
 			}
 			break;
 		case SFSE::MessagingInterface::kPostDataLoad:
 			sac::Runtime::Get().Install();
+			// self-test: every feature's state in one line, so a bug report shows the whole picture
+			REX::INFO("Self-test: {}", sac::status::Summary());
 			break;
 		default:
 			break;
@@ -58,7 +64,7 @@ namespace
 	}
 }
 
-// SFSE calls this when it loads the plugin, very early in the game's start-up. The trampoline (4 KB of
+// SFSE calls this when it loads the plugin, very early in the game's start-up. The trampoline (8 KB of
 // memory near the game's code) holds the small machine-code stubs the patches jump through.
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 {
@@ -67,7 +73,7 @@ SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 	}
 	SFSE::InitInfo info{};
 	info.trampoline = true;
-	info.trampolineSize = 4096;
+	info.trampolineSize = 8192;
 	info.hook = false;
 	SFSE::Init(a_sfse, info);
 
@@ -78,6 +84,8 @@ SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* a_sfse)
 	sac::font::PrepareGameFonts();
 	if (sac::Settings::Get().nativeSnap) {
 		sac::snap::Install();
+	} else {
+		sac::status::Set("Snapping onto turned parts", false, "turned off in the INI (bNativeSnap=0)");
 	}
 	sac::snap::InstallFloorStep();
 

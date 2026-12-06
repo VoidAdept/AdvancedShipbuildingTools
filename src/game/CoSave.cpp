@@ -8,6 +8,7 @@
 
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 // (shlobj.h cannot follow PCH.h, which undefines near/far for the engine headers)
 extern "C" __declspec(dllimport) HRESULT __stdcall SHGetKnownFolderPath(const GUID& rfid, DWORD dwFlags, HANDLE hToken, PWSTR* ppszPath);
@@ -27,6 +28,7 @@ namespace sac::cosave
 
 		std::mutex                 g_lock;
 		std::vector<ShipRec>       g_ships;
+		std::mutex                 g_writeLock;  // co-save files are written one at a time
 		std::atomic<std::uint32_t> g_generation{ 0 };
 		std::atomic<std::uint64_t> g_uid{ 1 };
 
@@ -329,13 +331,10 @@ namespace sac::cosave
 		// Writes the co-save for a save just made: only ships with something to restore are written; with
 		// nothing to restore at all, no file is written (and an old one of that name is removed). Written to a
 		// temporary file first and then moved into place, so a crash cannot leave half a file.
-		void WriteFor(const std::filesystem::path& a_save, float a_stamp)
+		// a_ships is the store as it was when the game saved (taken on the calling thread).
+		void WriteFor(const std::filesystem::path& a_save, float a_stamp, const std::vector<ShipRec>& ships)
 		{
-			std::vector<ShipRec> ships;
-			{
-				std::scoped_lock lock(g_lock);
-				ships = g_ships;
-			}
+			std::scoped_lock writing(g_writeLock);  // one write at a time, in order
 			const auto      file = CoSavePath(a_save);
 			std::error_code ec;
 			const bool      any = std::ranges::any_of(ships, [](const ShipRec& s) {
@@ -490,7 +489,9 @@ namespace sac::cosave
 
 		// The game has saved: writes the co-save next to the file it wrote (or, if that was not seen, the
 		// newest save file).
-		void FinishSave(std::string_view a_how)
+		// a_sync: write before returning (the game is about to quit to the desktop); otherwise the store is
+		// copied now and the file written on a worker thread, so the save itself does not wait on the disk.
+		void FinishSave(std::string_view a_how, bool a_sync = false)
 		{
 			std::filesystem::path path;
 			float                 stamp = 0.0f;
@@ -518,7 +519,16 @@ namespace sac::cosave
 				}
 				REX::INFO("Game saved ({}); save file not seen being written, using the newest: {}", a_how, path.filename().string());
 			}
-			WriteFor(path, stamp);
+			std::vector<ShipRec> ships;
+			{
+				std::scoped_lock lock(g_lock);
+				ships = g_ships;
+			}
+			if (a_sync) {
+				WriteFor(path, stamp, ships);
+				return;
+			}
+			std::thread([path = std::move(path), stamp, ships = std::move(ships)] { WriteFor(path, stamp, ships); }).detach();
 		}
 
 		// ---- the game's save / load events ----
@@ -550,7 +560,7 @@ namespace sac::cosave
 						g_writePending = false;
 						g_saveStamp = GameDays();
 					} else if (a_event.status == St::kSaveCompleted) {
-						FinishSave(std::format("op {}", op));
+						FinishSave(std::format("op {}", op), a_event.opType == RE::SaveLoadEvent::OpType::kExitSaveToDesktop);
 					}
 				} else if (IsLoad(a_event.opType)) {
 					if (a_event.status == St::kBegin) {

@@ -17,6 +17,7 @@
 #include "core/Profiler.h"
 #include "game/CoSave.h"
 #include "game/ShipModel.h"
+#include "probe/GraphScan.h"
 
 namespace sac
 {
@@ -114,6 +115,7 @@ namespace sac
 		int                          candidateIndex{ -1 };
 		int                          candidateCount{ 0 };
 		std::vector<CandidateMarker> candidates;
+		std::vector<Vec3>            nodeMismatches;  // nodes where the snap code and the model disagree (diagnostics)
 		ApplyMode                    applyMode{ ApplyMode::kLocal3D };
 		bool                         sticky{ false };
 		int                          overwriteCount{ 0 };
@@ -208,6 +210,7 @@ namespace sac
 		{
 			std::uintptr_t address{ 0 };
 			std::uint32_t  formID{ 0 };
+			std::uint32_t  baseID{ 0 };  // its base object (to recognise the piece when the builder remakes it)
 			Vec3           position;     // reference data, ship space
 			Vec3           angle;        // radians
 			bool           has3D{ false };
@@ -219,6 +222,7 @@ namespace sac
 			Vec3           rotAngle;
 			Mat3           rotWorldRotate;
 			Vec3           rotWorldTranslate;
+			bool           claimed{ false };  // while recapturing: already matched to a remade piece
 		};
 
 		// A module the mod has taken control of: the selection, and every entry of the registry (turned,
@@ -247,12 +251,21 @@ namespace sac
 			Vec3               primaryNewAngle;
 			bool               present{ true };  // false while the module is gone (removed, undone)
 			bool               inferred{ false };  // rotation found already on the module (an earlier session)
+			std::size_t        remadeTurned{ 0 };  // pieces the builder remade still turned (counted for the log)
+			std::size_t        redrawn{ 0 };       // still turned, but the 3D was redrawn: write it again
 			AxisAngles         inferredAngles;
 			bool               pivotAtOrigin{ false };  // turns about its origin (no hinge node known)
 			// A module attached further out than a turned one when it was turned follows that turn
 			// (followKey names the turned module). The builder may hold it already turned (it was
 			// snapped on natively after an earlier turn): baked is that turn, original -> held.
 			std::string followKey;
+			// Who it follows, by registry entry: followKey holds a position for parts placed this session,
+			// which an undo or redo of a move changes; the entry's own ID does not change.
+			std::uint64_t uid{ 0 };        // this entry, for the session (0: not in the registry yet)
+			std::uint64_t followUid{ 0 };  // the entry it follows (0: by followKey, or none)
+			// every place the builder has held its root this session: an undo or redo of a move puts it back
+			// at one of them (how a part with no Part ID yet is found again)
+			std::vector<Vec3> heldAt;
 			bool                     neighborsKnown{ false };  // modules next to it when it was first turned
 			std::vector<std::string> neighborsAtTurn;
 			Mat3        bakedR = Mat3::Identity();
@@ -285,7 +298,9 @@ namespace sac
 		void ProcessCommands();
 		void RefreshCamera();
 		void RefreshTarget();
-		void ScanBuilder(bool a_verbose, bool a_deep = false);
+		void ScanBuilder(bool a_verbose, bool a_deep = false, bool a_sliced = false);
+		void ContinueScan();
+		void FinishScanBuilder(probe::ScanResult a_result, bool a_verbose, std::size_t a_camerasBefore, std::uintptr_t a_root);
 		int  _cameraRetries{ 0 };
 		void ScanCameras();
 		// Ship parts: SMOD_* nodes under the builder's own scene root ("Spaceship Editor").
@@ -323,6 +338,7 @@ namespace sac
 		void BuildModules(const std::vector<std::uintptr_t>& a_refs, std::vector<Candidate>& a_out, bool a_verbose);
 		void ReconcileWithTable(const std::vector<std::uintptr_t>& a_refs, std::vector<Candidate>& a_parts);
 		[[nodiscard]] std::size_t TableSize() const;
+		bool                      BuilderRebuilding();
 		// Looks for the editor's own record of each module (what Save & Exit writes from).
 		void FindEditorModel();
 		// Measurement for hinge rotation: each module's snap template (attachment nodes) and its
@@ -460,6 +476,7 @@ namespace sac
 		std::uint32_t                                                  _builderMode{ 0 };
 		bool                                                           _builderModeKnown{ false };
 		bool                                                           _builderModeSeenEditing{ false };
+		bool                                                           _firstScanEditing{ false };  // the first builder scan ran in editing mode (not ship selection)
 		std::uint64_t                                                  _builderModeAt{ 0 };
 		int                                                            _hoverDisagree{ 0 };
 		int                                                            _hingeLogs{ 0 };
@@ -484,6 +501,9 @@ namespace sac
 		[[nodiscard]] Mat3   OwnTurn(const Target& a_t, const Mat3& a_above) const;
 		[[nodiscard]] Affine ChainFor(std::uint32_t a_rootFormID, bool a_includeSelf) const;
 		[[nodiscard]] const Target* RegistryByKey(const std::string& a_key) const;
+		// The entry a follower follows (by ID, else by key); null if it is gone or follows nothing.
+		[[nodiscard]] const Target* Leader(const Target& a_t) const;
+		std::uint64_t               _nextUid{ 1 };
 		[[nodiscard]] Target*       RegistryFind(std::uint32_t a_rootFormID);
 		[[nodiscard]] const Target* RegistryFind(std::uint32_t a_rootFormID) const;
 		void        Solve();
@@ -662,5 +682,33 @@ namespace sac
 		std::atomic<std::uint64_t> _mouseEdgeMs{ 0 };
 		std::vector<Target>                       _registry;  // every rotated module
 		std::uint64_t                             _lastMaintainMs{ 0 };
+		std::vector<Vec3>                         _nodeMismatches;  // from the last model check (debug overlay)
+		std::unique_ptr<probe::ScanJob>           _scanJob;  // a builder scan spread over frames (ContinueScan)
+		bool                                      _scanVerbose{ false };
+		std::size_t                               _scanCamerasBefore{ 0 };
+		std::uintptr_t                            _scanRoot{ 0 };
+		// The builder's own undo / redo, extended to the mod's changes: for every layout of the ship seen this
+		// session, the turns, shifts and turned nodes it had (FollowHistory).
+		struct ModuleState
+		{
+			std::string                   key;  // ModuleKeyFor: survives the builder remaking the part
+			PanelState                    panel;
+			Vec3                          offset;
+			std::vector<Target::NodeTurn> nodeTurns;
+		};
+		std::unordered_map<std::uint64_t, std::vector<ModuleState>> _history;
+		std::deque<std::uint64_t>                 _historyOrder;  // oldest first (capped)
+		bool                                      _wasRebuilding{ false };
+		bool                                      _restorePending{ false };  // a rebuild ended: put that layout's state back
+		std::uint64_t                             _rebuildEndedMs{ 0 };
+		[[nodiscard]] std::string                 ModuleKeyFor(const Candidate& a_c) const;
+		[[nodiscard]] std::optional<std::uint64_t> LayoutFingerprint() const;
+		[[nodiscard]] std::vector<ModuleState>    CurrentModState() const;
+		void                                      RestoreModState(const std::vector<ModuleState>& a_state);
+		void                                      FollowHistory();
+		std::vector<std::uint32_t>                _tableHandles;            // first reference of each part-table entry, 50 ms ago
+		std::uint64_t                             _rebuildSettleUntil{ 0 };  // captures wait until then (BuilderRebuilding)
+		std::uint64_t                             _rebuildSeenMs{ 0 };
+		bool                                      _rebuildWaitingForParts{ false };
 	};
 }

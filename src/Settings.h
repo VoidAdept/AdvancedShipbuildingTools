@@ -34,6 +34,7 @@ namespace sac
 		// Key that shows / hides the rotation and offset controls (rings, shift arrows, axis and position
 		// windows) while building. A Windows virtual-key code; 0 = no key. Default H.
 		int   keyToggleControls{ 0x48 };
+		int   lockedAxes{ 0 };  // padlocks: turn X / Y / Z in bits 0-2, shift X / Y / Z in bits 3-5 (AxisLocks)
 		float shiftStep{ 0.1f };        // metres per arrow click / drag step
 		bool  showPivotMarker{ true };  // mark the point the selected part turns about
 		bool  showNodeArrows{ true };   // arrows on the selected part's nodes while the experimental window is open
@@ -80,6 +81,12 @@ namespace sac
 		bool showDebugOverlay{ false };  // readout, numbered part markers, cursor crosshair, debug keys
 		bool diagnostics{ false };       // detailed logging, memory search, saved-blueprint checks
 		bool nativeSnap{ true };        // experimental: patch the builder so parts snap onto turned nodes directly
+		bool anyNodeType{ false };      // experimental: any attachment node connects to any other; only distance is checked
+		// [Snap] how far apart two nodes may be to snap (1 = the builder's own distance), and how far (degrees)
+		// a turned node's facing may be from the way one of the part's nodes faced before the turn to take its
+		// type. Wider helps with parts turned by odd angles and modded parts with angled nodes.
+		float snapDistanceScale{ 1.0f };
+		float snapAngleTolerance{ 45.5f };
 
 
 		// The one set of settings (loaded at plugin start).

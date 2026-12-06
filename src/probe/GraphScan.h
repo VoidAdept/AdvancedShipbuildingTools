@@ -43,5 +43,39 @@ namespace sac::probe
 		double                   elapsedMs{ 0.0 };
 	};
 
+	// The whole walk in one go (up to the budget).
 	[[nodiscard]] ScanResult ScanFrom(const void* a_root, std::string_view a_rootName, const ScanOptions& a_options);
+
+	// The same walk in slices: Step() works for at most a_sliceMs and returns true once the walk is done
+	// (or its total budget is spent), so a long scan can be spread over frames instead of stalling one.
+	// Memory read in a later slice may have changed since the walk began; every read is guarded, and
+	// whoever uses the results checks each object again (as with a single-frame scan).
+	class ScanJob
+	{
+	public:
+		ScanJob(const void* a_root, std::string_view a_rootName, ScanOptions a_options);
+		bool                     Step(double a_sliceMs);
+		[[nodiscard]] bool       Done() const noexcept { return _done; }
+		[[nodiscard]] ScanResult TakeResult() { return std::move(_result); }
+		[[nodiscard]] const ScanResult& Result() const noexcept { return _result; }
+
+	private:
+		struct Node
+		{
+			std::uintptr_t address;
+			int            parent;  // index in _nodes, -1 for the root
+			std::uint32_t  offset;  // where in the parent the pointer was
+			int            depth;
+			bool           raw;  // non-polymorphic block: scanned but not recorded
+		};
+		[[nodiscard]] std::string PathOf(int a_node) const;
+
+		ScanOptions                         _options;
+		std::string                         _rootName;
+		std::vector<Node>                   _nodes;
+		std::deque<int>                     _queue;
+		std::unordered_set<std::uintptr_t> _seen;
+		ScanResult                          _result;
+		bool                                _done{ false };
+	};
 }

@@ -28,7 +28,9 @@
 #include "core/Gizmo.h"
 #include "core/Panel.h"
 #include "game/Runtime.h"
+#include "game/SnapPatch.h"
 #include "ui/GameFont.h"
+#include "game/Status.h"
 
 namespace sac::ui
 {
@@ -91,8 +93,89 @@ namespace sac::ui
 			std::uint32_t         pickHoverSent{ 0 };
 			Vec2                  pickAt;
 			std::vector<PickItem> pickItems;
+			// typing an exact angle into a value box (axis -1: not typing)
+			int           typingAxis{ -1 };
+			std::uint32_t typingForm{ 0 };
+			std::string   typed;
+			// copy / paste: a part's turn, pivot and shift
+			bool       clipValid{ false };
+			PanelState clipPanel;
+			Vec3       clipOffset;
+			std::string clipLabel;
+			std::string flash;  // a short word on the panel after copy / paste
+			std::uint64_t flashUntil{ 0 };
 		};
 		RenderState g_state;
+
+		// Keys typed while a value box is being edited, from the input thread (OnInput swallows them so
+		// the builder never sees them: Esc would leave the builder, digits and Enter have uses there too).
+		std::atomic<bool> g_typing{ false };
+		std::mutex        g_typedLock;
+		std::string       g_typedKeys;  // digits, '-', '\b' backspace, '\n' Enter, '\x1b' Esc
+
+		// The character a keyboard scan code types in a value box, or 0 for none.
+		char TypedChar(std::uint32_t a_scan)
+		{
+			switch (a_scan) {
+			case 0x02: return '1';
+			case 0x03: return '2';
+			case 0x04: return '3';
+			case 0x05: return '4';
+			case 0x06: return '5';
+			case 0x07: return '6';
+			case 0x08: return '7';
+			case 0x09: return '8';
+			case 0x0A: return '9';
+			case 0x0B: return '0';
+			case 0x4F: return '1';  // numpad
+			case 0x50: return '2';
+			case 0x51: return '3';
+			case 0x4B: return '4';
+			case 0x4C: return '5';
+			case 0x4D: return '6';
+			case 0x47: return '7';
+			case 0x48: return '8';
+			case 0x49: return '9';
+			case 0x52: return '0';
+			case 0x0C:
+			case 0x4A: return '-';
+			case 0x0E: return '\b';
+			case 0x1C:
+			case 0x9C: return '\n';
+			case 0x01: return '\x1b';
+			default: return 0;
+			}
+		}
+
+		std::uint64_t TickMs() { return static_cast<std::uint64_t>(::GetTickCount64()); }
+
+		// The padlocks (kept in the INI, so they last between sessions).
+		AxisLocks Locks() { return AxisLocks::FromBits(Settings::Get().lockedAxes); }
+
+		void ToggleLock(bool a_shift, int a_axis)
+		{
+			auto  l = Locks();
+			auto& b = (a_shift ? l.shift : l.turn)[static_cast<std::size_t>(a_axis)];
+			b = !b;
+			auto& w = Settings::Get();
+			w.lockedAxes = l.Bits();
+			w.Save();
+		}
+
+		void Flash(std::string a_word)
+		{
+			g_state.flash = std::move(a_word);
+			g_state.flashUntil = TickMs() + 1500;
+		}
+
+		void StopTyping()
+		{
+			g_state.typingAxis = -1;
+			g_state.typed.clear();
+			g_typing.store(false, std::memory_order_release);
+			std::scoped_lock lock(g_typedLock);
+			g_typedKeys.clear();
+		}
 
 		// Axis colours (X, Y, Z), from the settings each frame: muted red, green, blue by default.
 		ImU32 kAxisColour[3]{ IM_COL32(217, 83, 79, 255), IM_COL32(143, 191, 78, 255), IM_COL32(78, 155, 217, 255) };
@@ -331,10 +414,14 @@ namespace sac::ui
 
 		// The three rotation rings in the axis colours: far halves faint, the ring under the cursor or being
 		// dragged brighter and thicker.
-		void DrawRings(ImDrawList* a_dl, const GizmoGeometry& a_geo, int a_hover, int a_active, float a_thickness)
+		void DrawRings(ImDrawList* a_dl, const GizmoGeometry& a_geo, int a_hover, int a_active, float a_thickness, const std::array<bool, 3>& a_locked)
 		{
 			// Back halves first (faint), then front halves, then the hovered/active ring on top in white.
+			// A locked axis has no ring: it cannot be turned.
 			const auto drawRing = [&](int k, bool front) {
+				if (a_locked[static_cast<std::size_t>(k)]) {
+					return;
+				}
 				const auto& r = a_geo.rings[k];
 				const bool  hot = k == a_active || (a_active < 0 && k == a_hover);
 				const float thick = a_thickness * (hot ? 1.6f : 1.0f);
@@ -450,9 +537,39 @@ namespace sac::ui
 			DL::AddLine(a_dl, V({ a_frame.x + 1.0f, ruleY }), V({ a_frame.x + a_frame.w - 1.0f, ruleY }), kRule, 1.0f);
 		}
 
-		// An axis row: colour tag and letter (or a word), arrows, the value.
+		// The padlock button at the end of a row: a body and a shackle, drawn closed and amber while the
+		// axis is locked, open and plain while it is free.
+		void DrawLock(ImDrawList* a_dl, const Rect& a_r, bool a_locked, bool a_hot, float s)
+		{
+			DL::AddRectFilled(a_dl, V(a_r.Min()), V(a_r.Max()), a_hot ? kText : kControlBg, 0.0f, 0);
+			Outline(a_dl, a_r, a_hot ? kText : (a_locked ? kAmber : kRule), a_locked && !a_hot ? 1.5f * s : 1.0f);
+			const ImU32 col = a_hot ? kTextOnLight : (a_locked ? kAmber : kTextDim);
+			const Vec2  c = a_r.Center();
+			const float bw = 7.0f * s, bh = 6.0f * s;  // half width and height of the body
+			const float bodyTop = c.y - bh * 0.35f;
+			DL::AddRectFilled(a_dl, V({ c.x - bw, bodyTop }), V({ c.x + bw, bodyTop + bh * 2.0f }), col, 1.5f * s, 0);
+			// keyhole
+			DL::AddRectFilled(a_dl, V({ c.x - 1.0f * s, bodyTop + bh * 0.6f }), V({ c.x + 1.0f * s, bodyTop + bh * 1.3f }),
+				a_hot ? kText : kControlBg, 0.0f, 0);
+			// shackle: a half circle over the body; open, its right leg is lifted clear of the body
+			const float r = bw * 0.68f;
+			const float lift = a_locked ? 0.0f : 3.5f * s;
+			const float legY = bodyTop - lift;
+			const float topY = legY - 3.0f * s;
+			std::array<ImVec2, 14> pts{};
+			std::size_t            n = 0;
+			pts[n++] = V({ c.x - r, a_locked ? bodyTop : legY + lift });
+			for (int i = 0; i <= 10; ++i) {
+				const float a = 3.14159265f * (1.0f - static_cast<float>(i) / 10.0f);
+				pts[n++] = V({ c.x + r * std::cos(a), topY - r * std::sin(a) });
+			}
+			pts[n++] = V({ c.x + r, legY });
+			DL::AddPolyline(a_dl, pts.data(), static_cast<int>(n), col, 0, 2.2f * s);
+		}
+
+		// An axis row: colour tag and letter (or a word), arrows, the value. Locked: arrows and value dimmed.
 		void DrawRow(ImDrawList* a_dl, const Rect& a_label, const Rect& a_dec, const Rect& a_value, const Rect& a_inc, ImU32 a_tag, const char* a_name,
-			const std::string& a_text, bool a_hotDec, bool a_hotInc, bool a_active, float s)
+			const std::string& a_text, bool a_hotDec, bool a_hotInc, bool a_active, float s, bool a_locked = false)
 		{
 			DL::AddRectFilled(a_dl, V(a_label.Min()), V({ a_label.x + 3.0f * s, a_label.y + a_label.h }), a_tag, 0.0f, 0);
 			const Rect inner{ a_label.x + 3.0f * s, a_label.y, a_label.w - 3.0f * s, a_label.h };
@@ -461,28 +578,53 @@ namespace sac::ui
 			} else {
 				TextFit(a_dl, g_fonts.bold, inner, kText, a_name, 13.0f * s, 1.0f * s, 2.0f * s);
 			}
-			DrawArrow(a_dl, a_dec, true, a_hotDec, s);
-			DrawArrow(a_dl, a_inc, false, a_hotInc, s);
+			if (a_locked) {
+				for (const Rect* r : { &a_dec, &a_inc }) {
+					DL::AddRectFilled(a_dl, V(r->Min()), V(r->Max()), WithAlpha(kControlBg, 0.4f), 0.0f, 0);
+					Outline(a_dl, *r, WithAlpha(kRule, 0.4f));
+				}
+			} else {
+				DrawArrow(a_dl, a_dec, true, a_hotDec, s);
+				DrawArrow(a_dl, a_inc, false, a_hotInc, s);
+			}
 			DL::AddRectFilled(a_dl, V(a_value.Min()), V(a_value.Max()), a_active ? WithAlpha(a_tag, 0.28f) : kControlBg, 0.0f, 0);
 			DL::AddLine(a_dl, V({ a_value.x, a_value.y + a_value.h - 1.0f }), V({ a_value.x + a_value.w, a_value.y + a_value.h - 1.0f }),
-				a_active ? a_tag : kRule, 1.0f);
-			TextFit(a_dl, g_fonts.regular, a_value, kText, a_text.c_str(), 20.0f * s, 0.4f * s, 4.0f * s);
+				a_locked ? kAmber : (a_active ? a_tag : kRule), 1.0f);
+			TextFit(a_dl, g_fonts.regular, a_value, a_locked ? kTextDim : kText, a_text.c_str(), 20.0f * s, 0.4f * s, 4.0f * s);
 		}
 
 		void DrawPanel(ImDrawList* a_dl, const PanelLayout& a_l, const PanelState& a_s, std::string_view a_module, PanelAction a_hover, int a_dragAxis,
-			const std::string& a_nodeName, int a_nodeCount)
+			const std::string& a_nodeName, int a_nodeCount, std::uint32_t a_form)
 		{
 			const float s = a_l.scale;
-			DrawWindow(a_dl, a_l.frame, a_l.title, "AXIS CONTROL", ModuleTitle(a_module), s, a_l.experimental.x - a_l.title.x - 6.0f * s);
+			// a feature switched off on this game version is said under the heading (details: the settings page);
+			// just after Copy / Paste, what happened is said there instead
+			std::string sub = ModuleTitle(a_module);
+			if (!g_state.flash.empty() && TickMs() < g_state.flashUntil) {
+				sub = g_state.flash;
+			} else if (const auto off = status::OffCount()) {
+				sub = std::format("{} feature{} off (see settings) \xC2\xB7 {}", off, off == 1 ? "" : "s", sub);
+			}
+			DrawWindow(a_dl, a_l.frame, a_l.title, "AXIS CONTROL", sub, s, a_l.experimental.x - a_l.title.x - 6.0f * s);
 			DrawToggle(a_dl, a_l.experimental, "Exp", Settings::Get().showExperimental, a_hover == PanelAction::kToggleExperimental, s);
 
 			constexpr PanelAction dec[3]{ PanelAction::kDecX, PanelAction::kDecY, PanelAction::kDecZ };
 			constexpr PanelAction inc[3]{ PanelAction::kIncX, PanelAction::kIncY, PanelAction::kIncZ };
 			const int             values[3]{ a_s.angles.x, a_s.angles.y, a_s.angles.z };
 			for (int i = 0; i < 3; ++i) {
-				DrawRow(a_dl, a_l.label[i], a_l.dec[i], a_l.value[i], a_l.inc[i], kAxisColour[i], kAxisName[i], std::format("{:+d}\xC2\xB0", values[i]),
-					a_hover == dec[i], a_hover == inc[i], a_dragAxis == i, s);
+				const bool typing = g_state.typingAxis == i;
+				const auto text = typing ? (g_state.typed.empty() ? std::string("_") : g_state.typed + "_") : std::format("{:+d}\xC2\xB0", values[i]);
+				const bool locked = Locks().turn[static_cast<std::size_t>(i)];
+				DrawRow(a_dl, a_l.label[i], a_l.dec[i], a_l.value[i], a_l.inc[i], kAxisColour[i], kAxisName[i], text, a_hover == dec[i],
+					a_hover == inc[i], a_dragAxis == i || typing, s, locked);
+				constexpr PanelAction lockAction[3]{ PanelAction::kLockX, PanelAction::kLockY, PanelAction::kLockZ };
+				DrawLock(a_dl, a_l.lock[i], locked, a_hover == lockAction[i], s);
 			}
+			// Copy / Paste (what happened shows under the heading for a moment)
+			(void)a_form;
+			DrawButton(a_dl, a_l.copy, "Copy", a_hover == PanelAction::kCopy, s);
+			DrawButton(a_dl, a_l.paste, g_state.clipValid ? "Paste" : "-", a_hover == PanelAction::kPaste && g_state.clipValid, s);
+
 			DrawButton(a_dl, a_l.reset, "Reset", a_hover == PanelAction::kReset, s);
 			if (a_s.restricted) {
 				DrawToggle(a_dl, a_l.step, "90\xC2\xB0 lock", true, a_hover == PanelAction::kCycleStep, s);
@@ -523,8 +665,11 @@ namespace sac::ui
 			constexpr AdvancedAction dec[3]{ AdvancedAction::kShiftDecX, AdvancedAction::kShiftDecY, AdvancedAction::kShiftDecZ };
 			constexpr AdvancedAction inc[3]{ AdvancedAction::kShiftIncX, AdvancedAction::kShiftIncY, AdvancedAction::kShiftIncZ };
 			for (int i = 0; i < 3; ++i) {
+				const bool locked = Locks().shift[static_cast<std::size_t>(i)];
 				DrawRow(a_dl, a_l.label[i], a_l.dec[i], a_l.value[i], a_l.inc[i], kAxisColour[i], kAxisName[i], std::format("{:+.2f} m", Component(a_s.offset, i)),
-					a_hover == dec[i], a_hover == inc[i], a_dragAxis == i, s);
+					a_hover == dec[i], a_hover == inc[i], a_dragAxis == i, s, locked);
+				constexpr AdvancedAction lockAction[3]{ AdvancedAction::kLockShiftX, AdvancedAction::kLockShiftY, AdvancedAction::kLockShiftZ };
+				DrawLock(a_dl, a_l.lock[i], locked, a_hover == lockAction[i], s);
 			}
 			DrawButton(a_dl, a_l.reset, "Reset", a_hover == AdvancedAction::kShiftReset, s);
 			DrawButton(a_dl, a_l.step, std::format("Step {:.2f}", a_s.step).c_str(), a_hover == AdvancedAction::kShiftStep, s);
@@ -596,6 +741,12 @@ namespace sac::ui
 			                              a_floorGame > 0.0f ? std::format("R/F {:.2f} M (GAME)", a_floorGame) : std::string("R/F GAME STEP");
 			TextFit(a_dl, g_fonts.bold, a_l.floorValue, custom ? kAmber : kText, floorText.c_str(), 13.0f * s, 1.0f * s, 5.0f * s);
 			DrawButton(a_dl, a_l.floorReset, "Default", custom && a_hover == NodeAction::kFloorReset, s);
+
+			// any attachment node type connects to any other: distance alone decides (needs the snap patch)
+			section(a_l.rulesHeading, "Attachment Rules");
+			const bool available = snap::AnyNodeTypeAvailable();
+			DrawToggle(a_dl, a_l.anyNode, available ? "Any node type connects" : "Any node type (unavailable)", available && Settings::Get().anyNodeType,
+				available && a_hover == NodeAction::kToggleAnyNode, s);
 		}
 
 		// An arrow on each attachment node of the selected part, the way it faces (it mates with nodes
@@ -640,14 +791,15 @@ namespace sac::ui
 		}
 
 		// The six shift arrows on the selected part, in the axis colours.
-		void DrawArrows(ImDrawList* a_dl, const ArrowGeometry& a_geo, int a_hover, int a_active, float a_thickness)
+		// The shift arrows on the part; a locked axis has none.
+		void DrawArrows(ImDrawList* a_dl, const ArrowGeometry& a_geo, int a_hover, int a_active, float a_thickness, const std::array<bool, 3>& a_locked)
 		{
 			// far arrows first
 			std::array<int, 3> order{ 0, 1, 2 };
 			std::ranges::sort(order, [&](int a, int b) { return a_geo.axes[a].depth > a_geo.axes[b].depth; });
 			for (const int k : order) {
 				const auto& a = a_geo.axes[k];
-				if (!a.visible) {
+				if (!a.visible || a_locked[static_cast<std::size_t>(k)]) {
 					continue;
 				}
 				const bool  hot = k == a_active || (a_active < 0 && k == a_hover);
@@ -723,6 +875,15 @@ namespace sac::ui
 				TextShadowed(a_dl, nullptr, p.px + Vec2{ 8.0f * s, -8.0f * s }, col, label.c_str(), 13.0f * s);
 			}
 
+			// Nodes where the snap code and the drawn model disagree by more than 5 cm (diagnostics' model
+			// check): a red ring each, so a misplaced node can be seen and reported.
+			for (const auto& at : a_snap.nodeMismatches) {
+				const auto p = Project(a_snap.camera, at, a_display);
+				if (p.visible) {
+					DL::AddCircle(a_dl, V(p.px), 7.0f * s, IM_COL32(235, 60, 60, 240), 16, 2.5f);
+				}
+			}
+
 			// Cursor crosshair: shows where the mod thinks the cursor is.
 			if (settings.showCursorCrosshair && a_cursor) {
 				const Vec2  c = *a_cursor;
@@ -761,8 +922,11 @@ namespace sac::ui
 		}
 
 		// Sends the axis window's new values to the game thread.
-		void SendPanel(const TargetView& a_target, const PanelState& a_state)
+		void SendPanel(const TargetView& a_target, const PanelState& a_requested)
 		{
+			// every change goes through here: a locked axis keeps the angle the part has now
+			const PanelState& now = g_state.sentValid && g_state.sentForm == a_target.formID ? g_state.sent : a_target.panel;
+			const PanelState  a_state = KeepLocked(now, a_requested, Locks().turn);
 			if (g_state.sentValid && g_state.sentForm == a_target.formID && g_state.sent.angles == a_state.angles &&
 				g_state.sent.step == a_state.step && g_state.sent.space == a_state.space && g_state.sent.pivotCentre == a_state.pivotCentre &&
 				g_state.sent.pivotNode == a_state.pivotNode) {
@@ -778,8 +942,11 @@ namespace sac::ui
 		}
 
 		// Sends a new shift for the selected part to the game thread.
-		void SendOffset(const TargetView& a_target, Vec3 a_offset)
+		void SendOffset(const TargetView& a_target, Vec3 a_requested)
 		{
+			// a locked axis keeps the shift the part has now
+			const Vec3 now = g_state.sentOffsetValid && g_state.sentOffsetForm == a_target.formID ? g_state.sentOffset : a_target.offset;
+			const Vec3 a_offset = KeepLockedShift(now, a_requested, Locks().shift);
 			if (g_state.sentOffsetValid && g_state.sentOffsetForm == a_target.formID && (g_state.sentOffset - a_offset).Length() < 1e-5f) {
 				return;
 			}
@@ -853,7 +1020,7 @@ namespace sac::ui
 				g_state.hiddenByKey = 0;
 			}
 
-			if (!a_snap.target.valid || a_snap.otherMenuOpen || g_state.hiddenByKey) {
+			if (!a_snap.target.valid || a_snap.otherMenuOpen || g_state.hiddenByKey || g_state.typingAxis >= 0) {
 				return;
 			}
 			PanelState state = g_state.sentValid && g_state.sentForm == a_snap.target.formID ? g_state.sent : a_snap.target.panel;
@@ -1037,8 +1204,9 @@ namespace sac::ui
 				state.restricted = t.panel.restricted;
 
 				// Rings
-				GizmoGeometry geo;
-				RingHit       hit;
+				GizmoGeometry   geo;
+				RingHit         hit;
+				const AxisLocks locks = Locks();
 				// the toggle key hides the rotation and offset controls: rings, shift arrows and both windows
 				const bool showControls = !g_state.controlsHidden;
 				if (settings.showRings && showControls) {
@@ -1051,6 +1219,9 @@ namespace sac::ui
 					geo = BuildGizmo(in, 96);
 					if (cursor && !g_state.drag.Active()) {
 						hit = HitTestRings(geo, *cursor, 10.0f * display.y / 1080.0f);
+						if (hit.axis >= 0 && locks.turn[static_cast<std::size_t>(hit.axis)]) {
+							hit = {};  // a locked ring cannot be grabbed
+						}
 					}
 				}
 
@@ -1067,6 +1238,23 @@ namespace sac::ui
 					if (cursor) {
 						hover = HitPanel(controls.axis, *cursor);
 						posHover = HitPosition(controls.position, *cursor);
+						// a locked row's arrows and value box do nothing
+						const auto turnLocked = [&](PanelAction a, PanelAction d, PanelAction i, PanelAction e, int k) {
+							return (a == d || a == i || a == e) && locks.turn[static_cast<std::size_t>(k)];
+						};
+						if (turnLocked(hover, PanelAction::kDecX, PanelAction::kIncX, PanelAction::kEditX, 0) ||
+							turnLocked(hover, PanelAction::kDecY, PanelAction::kIncY, PanelAction::kEditY, 1) ||
+							turnLocked(hover, PanelAction::kDecZ, PanelAction::kIncZ, PanelAction::kEditZ, 2)) {
+							hover = PanelAction::kBackground;
+						}
+						const auto shiftLocked = [&](AdvancedAction a, AdvancedAction d, AdvancedAction i, int k) {
+							return (a == d || a == i) && locks.shift[static_cast<std::size_t>(k)];
+						};
+						if (shiftLocked(posHover, AdvancedAction::kShiftDecX, AdvancedAction::kShiftIncX, 0) ||
+							shiftLocked(posHover, AdvancedAction::kShiftDecY, AdvancedAction::kShiftIncY, 1) ||
+							shiftLocked(posHover, AdvancedAction::kShiftDecZ, AdvancedAction::kShiftIncZ, 2)) {
+							posHover = AdvancedAction::kBackground;
+						}
 						if (controls.showNodes) {
 							nodeHover = HitNode(controls.node, *cursor);
 						}
@@ -1102,6 +1290,9 @@ namespace sac::ui
 					arrows = BuildArrows(t.center, r * 1.08f, r * 1.6f, snap.camera, display);
 					if (cursor && !g_state.arrowDrag.Active() && !g_state.drag.Active() && hover == PanelAction::kNone && advHover == AdvancedAction::kNone) {
 						arrowHit = HitTestArrows(arrows, *cursor, 10.0f * display.y / 1080.0f);
+						if (arrowHit >= 0 && locks.shift[static_cast<std::size_t>(arrowHit)]) {
+							arrowHit = -1;  // a locked shift arrow cannot be grabbed
+						}
 					}
 				}
 				if (arrowHit >= 0) {
@@ -1111,9 +1302,86 @@ namespace sac::ui
 				wantMouse = g_state.drag.Active() || g_state.arrowDrag.Active() || hit.axis >= 0 || arrowHit >= 0 || hover != PanelAction::kNone ||
 				            advHover != AdvancedAction::kNone || nodeHover != NodeAction::kNone;
 
+				// Typing in a value box: what was typed since last frame; Enter puts it on the part, Esc (or
+				// another part) drops it.
+				if (g_state.typingAxis >= 0 && g_state.typingForm != t.formID) {
+					StopTyping();
+				}
+				if (g_state.typingAxis >= 0) {
+					std::string keys;
+					{
+						std::scoped_lock lock(g_typedLock);
+						keys.swap(g_typedKeys);
+					}
+					for (const char c : keys) {
+						if (c == '\x1b') {
+							StopTyping();
+							break;
+						}
+						if (c == '\b') {
+							if (!g_state.typed.empty()) {
+								g_state.typed.pop_back();
+							}
+						} else if (c == '\n') {
+							if (const auto deg = ParseTypedAngle(g_state.typed)) {
+								ApplyTypedAngle(state, static_cast<Axis>(g_state.typingAxis), *deg);
+								SendPanel(t, state);
+							}
+							StopTyping();
+							break;
+						} else if (c == '-') {
+							g_state.typed = g_state.typed.starts_with('-') ? g_state.typed.substr(1) : "-" + g_state.typed;
+						} else if (g_state.typed.size() < 4) {
+							g_state.typed.push_back(c);
+						}
+					}
+				}
+
 				// Press handling
 				if (pressed && cursor) {
-					if (hover == PanelAction::kToggleExperimental) {
+					// a click anywhere else ends typing (what was typed is dropped)
+					const bool onTypedBox = (hover == PanelAction::kEditX && g_state.typingAxis == 0) ||
+					                        (hover == PanelAction::kEditY && g_state.typingAxis == 1) ||
+					                        (hover == PanelAction::kEditZ && g_state.typingAxis == 2);
+					if (g_state.typingAxis >= 0 && !onTypedBox) {
+						StopTyping();
+					}
+					if (hover == PanelAction::kEditX || hover == PanelAction::kEditY || hover == PanelAction::kEditZ) {
+						if (!onTypedBox) {
+							g_state.typingAxis = hover == PanelAction::kEditX ? 0 : hover == PanelAction::kEditY ? 1 : 2;
+							g_state.typingForm = t.formID;
+							g_state.typed.clear();
+							{
+								std::scoped_lock lock(g_typedLock);
+								g_typedKeys.clear();
+							}
+							g_typing.store(true, std::memory_order_release);
+						}
+					} else if (hover == PanelAction::kLockX || hover == PanelAction::kLockY || hover == PanelAction::kLockZ) {
+						ToggleLock(false, hover == PanelAction::kLockX ? 0 : hover == PanelAction::kLockY ? 1 : 2);
+					} else if (advHover == AdvancedAction::kLockShiftX || advHover == AdvancedAction::kLockShiftY || advHover == AdvancedAction::kLockShiftZ) {
+						ToggleLock(true, advHover == AdvancedAction::kLockShiftX ? 0 : advHover == AdvancedAction::kLockShiftY ? 1 : 2);
+					} else if (hover == PanelAction::kCopy) {
+						g_state.clipValid = true;
+						g_state.clipPanel = state;
+						g_state.clipOffset = adv.offset;
+						g_state.clipLabel = t.label;
+						Flash("Copied");
+					} else if (hover == PanelAction::kPaste) {
+						if (g_state.clipValid) {
+							PanelState next = state;
+							next.angles = g_state.clipPanel.angles;
+							next.space = g_state.clipPanel.space;
+							next.pivotCentre = g_state.clipPanel.pivotCentre;
+							next.step = g_state.clipPanel.step;
+							next.pivotNode = -1;  // node indices are each part's own
+							SendPanel(t, next);
+							state = next;
+							adv.offset = g_state.clipOffset;
+							SendOffset(t, adv.offset);
+							Flash("Pasted");
+						}
+					} else if (hover == PanelAction::kToggleExperimental) {
 						auto& w = Settings::Get();
 						w.showExperimental = !w.showExperimental;
 						w.Save();
@@ -1168,6 +1436,13 @@ namespace sac::ui
 						case NodeAction::kTogglePickList:
 							w.pickList = !w.pickList;
 							w.Save();
+							break;
+						case NodeAction::kToggleAnyNode:
+							if (snap::AnyNodeTypeAvailable()) {
+								w.anyNodeType = !w.anyNodeType;
+								w.Save();
+								Flash(w.anyNodeType ? "Any node type: on" : "Any node type: off");
+							}
 							break;
 						case NodeAction::kFloorDec:
 						case NodeAction::kFloorInc:
@@ -1253,10 +1528,10 @@ namespace sac::ui
 				}
 
 				if (geo.valid) {
-					DrawRings(dl, geo, hit.axis, dragAxis, settings.ringThickness * display.y / 1080.0f);
+					DrawRings(dl, geo, hit.axis, dragAxis, settings.ringThickness * display.y / 1080.0f, locks.turn);
 				}
 				if (arrows.valid) {
-					DrawArrows(dl, arrows, arrowHit, shiftAxis, settings.ringThickness * display.y / 1080.0f);
+					DrawArrows(dl, arrows, arrowHit, shiftAxis, settings.ringThickness * display.y / 1080.0f, locks.shift);
 				}
 				if (settings.showExperimental && settings.nodeRotation && settings.showNodeArrows && windows) {
 					DrawNodeArrows(dl, snap.camera, display, t, g_state.nodeIndex, nodeAngles);
@@ -1277,7 +1552,7 @@ namespace sac::ui
 					Text(dl, g_fonts.regular, { plate.x + 12.0f * k, plate.y + 5.0f * k }, kText, txt.c_str(), 18.0f * k, 0.6f * k);
 				}
 				if (windows) {
-					DrawPanel(dl, controls.axis, state, t.label, hover, dragAxis, t.pivotNodeName, t.pivotNodeCount);
+					DrawPanel(dl, controls.axis, state, t.label, hover, dragAxis, t.pivotNodeName, t.pivotNodeCount, t.formID);
 					DrawPosition(dl, controls.position, adv, posHover, shiftAxis);
 					if (controls.showNodes) {
 						DrawNodeWindow(dl, controls.node, t, g_state.nodeIndex, nodeAngles, nodeHover, snap.floorStepGame);
@@ -1286,6 +1561,9 @@ namespace sac::ui
 			} else {
 				g_state.drag.End();
 				g_state.arrowDrag.End();
+				if (g_state.typingAxis >= 0) {
+					StopTyping();  // no part, or the builder's own screens: keys go back to the builder
+				}
 			}
 
 			if (g_state.pickOpen) {
@@ -1408,6 +1686,21 @@ namespace sac::ui
 		{
 			if (!a_event || !Runtime::Get().BuilderOpen()) {
 				return false;
+			}
+
+			// Typing an angle: every key goes to the value box, none to the builder.
+			if (g_typing.load(std::memory_order_acquire) && a_event->eventType == RE::InputEvent::EventType::kButton &&
+				a_event->deviceType == RE::InputEvent::DeviceType::kKeyboard) {
+				const auto* key = static_cast<const RE::ButtonEvent*>(a_event);
+				if (key->value > 0.0f && key->heldDownSecs == 0.0f) {
+					if (const char c = TypedChar(key->idCode)) {
+						std::scoped_lock lock(g_typedLock);
+						if (g_typedKeys.size() < 32) {
+							g_typedKeys.push_back(c);
+						}
+					}
+				}
+				return true;
 			}
 
 			if (a_event->eventType == RE::InputEvent::EventType::kButton &&

@@ -184,6 +184,23 @@ static void TestEngineAngles()
 		const Mat3 m = EngineMatrixFromAngle(a);
 		CHECK(EngineMatrixFromAngle(AngleFromEngineMatrix(m)).MaxAbsDiff(m) < 1e-4f);
 	}
+	// Pieces pitched just short of 90 deg (Antares Supra places hundreds at 89.75 deg), turned by the
+	// mod: the angle written to the reference must give back the same rotation to well within the
+	// "still turned" tolerance (2e-3). The old asin-threshold decomposition lost up to 4.4e-3 here.
+	{
+		float worst = 0.0f;
+		const Vec3 pieces[]{ { -0.27975f, -1.56636f, 0.0f }, { 1.2f, 1.5700f, -0.3f }, { 0.0f, -1.5703f, 2.0f },
+			{ 3.14159f, 1.56636f, 4.71239f }, { 0.4f, kPi * 0.5f, -0.9f } };
+		for (const auto& p : pieces) {
+			for (int yaw = -180; yaw < 180; yaw += 5) {
+				for (const AxisAngles t : { AxisAngles{ 0, 0, yaw }, AxisAngles{ yaw / 2, 0, 0 }, AxisAngles{ 0, yaw / 2, 0 } }) {
+					const Mat3 m = ComposeLocal(EngineMatrixFromAngle(p), t, Space::kShip);
+					worst = std::max(worst, EngineMatrixFromAngle(AngleFromEngineMatrix(m)).MaxAbsDiff(m));
+				}
+			}
+		}
+		CHECK(worst < 1e-4f);
+	}
 	// A 45 deg ship-space turn about Z on an unrotated part is angle (0, 0, 45 deg).
 	const Mat3 turned = ComposeLocal(Mat3::Identity(), { 0, 0, 45 }, Space::kShip);
 	const Vec3 a = AngleFromEngineMatrix(turned);
@@ -317,9 +334,81 @@ static void TestPanel()
 	CHECK(HitPanel(l, l.reset.Center()) == PanelAction::kReset);
 	CHECK(HitPanel(l, l.step.Center()) == PanelAction::kCycleStep);
 	CHECK(HitPanel(l, l.space.Center()) == PanelAction::kToggleSpace);
-	CHECK(HitPanel(l, l.value[1].Center()) == PanelAction::kBackground);
+	CHECK(HitPanel(l, l.value[1].Center()) == PanelAction::kEditY);
+	CHECK(HitPanel(l, l.copy.Center()) == PanelAction::kCopy);
+	CHECK(HitPanel(l, l.paste.Center()) == PanelAction::kPaste);
+	// the bottom row sits inside the window, below the pivot node row
+	CHECK(l.paste.x + l.paste.w <= l.frame.x + l.frame.w + 0.01f && l.copy.y + l.copy.h <= l.frame.y + l.frame.h + 0.01f);
+	CHECK(l.copy.y >= l.nodeValue.y + l.nodeValue.h);
 	CHECK(HitPanel(l, { 5, 5 }) == PanelAction::kNone);
 
+	// all windows (with the experimental window and its node rows) shrink to fit one column, docked or not
+	for (const Vec2 disp : { Vec2{ 1920.0f, 1080.0f }, Vec2{ 2560.0f, 1440.0f }, Vec2{ 1280.0f, 720.0f } }) {
+		for (const float ui : { 1.0f, 1.5f, 2.0f }) {
+			for (const bool dock : { false, true }) {
+				const ControlsLayout cl = LayoutControls({ 0.8f, 0.2f }, disp, ui, false, dock, true, true);
+				CHECK_NEAR(cl.node.frame.x, cl.axis.frame.x, 0.01f);
+				CHECK_NEAR(cl.position.frame.x, cl.axis.frame.x, 0.01f);
+				CHECK(cl.node.frame.y + cl.node.frame.h <= disp.y + 0.01f);
+				CHECK(cl.node.anyNode.w > 0.0f && cl.node.anyNode.y + cl.node.anyNode.h <= cl.node.frame.y + cl.node.frame.h + 0.01f);
+			}
+		}
+	}
+
+	// axis locks: the padlock sits at the end of each row, inside the window, and is hit before the arrows
+	{
+		const ControlsLayout cl = LayoutControls({ 1500.0f, 300.0f }, { 1920.0f, 1080.0f }, 1.0f, false);
+		for (int i = 0; i < 3; ++i) {
+			const auto& lk = cl.axis.lock[static_cast<std::size_t>(i)];
+			CHECK(lk.w > 0.0f && lk.x >= cl.axis.inc[static_cast<std::size_t>(i)].x + cl.axis.inc[static_cast<std::size_t>(i)].w);
+			CHECK(lk.x + lk.w <= cl.axis.frame.x + cl.axis.frame.w + 0.01f);
+			CHECK(cl.axis.value[static_cast<std::size_t>(i)].w > 40.0f);
+			const auto& pl = cl.position.lock[static_cast<std::size_t>(i)];
+			CHECK(pl.x + pl.w <= cl.position.frame.x + cl.position.frame.w + 0.01f);
+		}
+		CHECK(HitPanel(cl.axis, cl.axis.lock[1].Center()) == PanelAction::kLockY);
+		CHECK(HitPosition(cl.position, cl.position.lock[2].Center()) == AdvancedAction::kLockShiftZ);
+		CHECK(HitPosition(cl.position, cl.position.inc[2].Center()) == AdvancedAction::kShiftIncZ);
+
+		PanelState before;
+		before.angles = { 10, 20, 30 };
+		PanelState after = before;
+		after.angles = { 0, 0, 0 };
+		after.space = Space::kLocal;
+		const PanelState kept = KeepLocked(before, after, { false, true, false });
+		CHECK(kept.angles.x == 0 && kept.angles.y == 20 && kept.angles.z == 0 && kept.space == Space::kLocal);
+		const Vec3 shift = KeepLockedShift({ 1.0f, 2.0f, 3.0f }, { 0.0f, 0.0f, 0.0f }, { true, false, true });
+		CHECK(Near(shift, { 1.0f, 0.0f, 3.0f }, 1e-6f));
+		AxisLocks locks;
+		locks.turn = { true, false, true };
+		locks.shift = { false, true, false };
+		CHECK(locks.Bits() == 0b010101);
+		const AxisLocks back = AxisLocks::FromBits(locks.Bits());
+		CHECK(back.turn == locks.turn && back.shift == locks.shift);
+	}
+
+	// typed angles
+	CHECK(ParseTypedAngle("37") == 37);
+	CHECK(ParseTypedAngle("-120") == -120);
+	CHECK(ParseTypedAngle("270") == -90);
+	CHECK(ParseTypedAngle("180") == 180);
+	CHECK(!ParseTypedAngle(""));
+	CHECK(!ParseTypedAngle("-"));
+	CHECK(!ParseTypedAngle("4a"));
+	{
+		PanelState t;
+		t.step = 5;
+		ApplyTypedAngle(t, Axis::kY, 37);
+		CHECK(t.angles.y == 37 && t.step == 1);
+		PanelState u;
+		u.step = 15;
+		ApplyTypedAngle(u, Axis::kZ, 45);
+		CHECK(u.angles.z == 45 && u.step == 15);
+		PanelState r;
+		r.restricted = true;
+		ApplyTypedAngle(r, Axis::kX, 100);
+		CHECK(r.angles.x == 90);
+	}
 	// Anchors off-screen are clamped.
 	const auto clamped = LayoutPanel({ 1.5f, 1.5f }, { 1280, 720 }, 1.0f);
 	CHECK(clamped.frame.x + clamped.frame.w <= 1280.0f + 0.01f);

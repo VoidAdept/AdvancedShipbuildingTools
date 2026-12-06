@@ -59,6 +59,24 @@ through + 0x08. The payload starts after a 0x18-byte header.
 A snap template also lists nodes a part does not use (for example those of its other flips). The
 entry's node list tells you which nodes are live.
 
+Other fields of an entry, read from a live entry (1.16.244):
+
+| Offset | What it holds |
+|---|---|
+| entry + **0x08** | four flag bytes (`01 01 01 01` normally). They change while undo / redo remakes the ship |
+| entry + **0x10** | the part's root position, ship space (3 floats) |
+| entry + **0xC0** / **0xD0** | an axis-aligned bounding box: centre, then half-extents (3 floats each) |
+| entry + **0x1B0** / **0x1C0** | a second copy of that box |
+
+There is **no rotation** in the entry. Turning a part (with the mod, 0° to −90°) changed no word of
+its entry; only moving it did (+0x10, +0xC0). The builder keeps each piece's angle on the reference
+itself. Two consequences:
+- The builder's bounding box stays the unturned one after the mod turns a part. Anything the builder
+  checks against that box (overlap) sees the part as it was before the turn.
+- On undo / redo the builder remakes every part. The table first empties (handles 0, flags change),
+  then fills again with new references a few hundred ms later. Wait for it to settle before reading
+  the parts: `Runtime::BuilderRebuilding` does this.
+
 ## 3. Attachment nodes ("snap nodes")
 
 | Thing | Layout |
@@ -147,5 +165,10 @@ Every site is checked byte for byte before writing (see `src/game/SnapPatch.cpp`
   else (such as a model moved away from its own nodes) needs a file of your own next to the save. SFSE
   for Starfield has no co-save. This mod watches the game's file imports (`CreateFileW`, `MoveFileExW`,
   `ReplaceFileW`...) to learn which `.sfs` is being written or read.
+- **Angles near 90° pitch:** decompose the engine matrix with `atan2` for the pitch and keep the
+  roll and yaw terms until the pitch is truly 90°. An `asin` with a cut-off (|sin| > 0.99999 → gimbal
+  lock) loses up to 0.25° for pieces at 89.75°, which some part packs use a lot. See
+  `EulerXYZFromMatrix` in `src/core/Math.h`.
 - **RTTI:** from any object, `vtable[-1]` → CompleteObjectLocator → class name and bases (see
-  `src/probe/Rtti.cpp`). This is the safest way to identify objects found by walking memory.
+  `src/probe/Rtti.cpp`). This is the safest way to identify objects found by walking memory. Cache the answer per
+  vtable pointer (a class's vtable never moves): the mod asks thousands of times per scan.

@@ -4,6 +4,8 @@
 
 #include "Settings.h"
 #include "ui/Overlay.h"
+#include "game/Status.h"
+#include "game/SnapPatch.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -223,6 +225,31 @@ namespace sac::ui
 		ImGuiMCP::Checkbox("Show the experimental window: node control (also: EXP on the axis window)", &s.showExperimental);
 		ImGuiMCP::Checkbox("Show shift arrows on the selected part", &s.showShiftArrows);
 		ImGuiMCP::SliderFloat("Shift step", &s.shiftStep, 0.01f, 1.0f, "%.2f m");
+
+		ImGuiMCP::SeparatorText("Experimental");
+		ImGuiMCP::Checkbox("Any attachment type connects (distance only)", &s.anyNodeType);
+		if (ImGuiMCP::IsItemHovered()) {
+			ImGuiMCP::SetTooltip("Every attachment node connects to every other, whatever its type: equipment nodes, top, bottom and "
+								 "side nodes alike. Only the snap distance is checked, so parts can be attached in ways the game "
+								 "would not allow. The add-part menu also lists the parts that fit a node this way (reopen the menu "
+								 "after switching). Also in the overlay's Experimental window. Takes effect at once.");
+		}
+		if (s.anyNodeType && !snap::AnyNodeTypeAvailable()) {
+			ImGuiMCP::TextUnformatted("  Not available: the snap patch is off (see Feature status below).");
+		}
+
+		ImGuiMCP::SeparatorText("Snapping onto turned parts");
+		ImGuiMCP::SliderFloat("Snap distance (1 = the game's)", &s.snapDistanceScale, 0.25f, 4.0f, "%.2f x");
+		ImGuiMCP::SliderFloat("Facing tolerance for turned nodes", &s.snapAngleTolerance, 5.0f, 60.0f, "%.1f\xC2\xB0");
+		if (ImGuiMCP::IsItemHovered()) {
+			ImGuiMCP::SetTooltip("How far a turned node may face from one of the part's original directions and still snap like it. "
+								 "Wider helps with parts turned by odd angles.");
+		}
+
+		ImGuiMCP::SeparatorText("Feature status (this game version)");
+		for (const auto& f : status::All()) {
+			ImGuiMCP::TextUnformatted(std::format("{}  {}{}", f.on ? "ON " : "OFF", f.name, f.detail.empty() ? "" : "  (" + f.detail + ")").c_str());
+		}
 
 		ImGuiMCP::SeparatorText("Debug");
 		ImGuiMCP::Checkbox("Show debug overlay (readout, part markers, cursor)", &s.showDebugOverlay);
