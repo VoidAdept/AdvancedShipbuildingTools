@@ -150,7 +150,8 @@ namespace sac::snap
 			return &it->second;
 		}
 
-		std::atomic<std::uint64_t> g_liveFixes{ 0 };  // reads of a turned part the builder had reset, turned back
+		std::atomic<std::uint64_t> g_liveFixes{ 0 };
+		std::atomic<std::uint64_t> g_activity{ 0 };  // snap searches and snap moves: a part is being placed or moved  // reads of a turned part the builder had reset, turned back
 
 		// A turned piece's placement as the mod has it: the reference as it is if it still holds the
 		// mod's turn; if it holds the builder's own placement (the builder rewrites turned parts while
@@ -166,8 +167,10 @@ namespace sac::snap
 				return { now, p, false };
 			}
 			g_liveFixes.fetch_add(1, std::memory_order_relaxed);
-			const auto live = geom::ReapplyTurn({ a_turn.turnedR, a_turn.turnedPos }, { a_turn.heldR, a_turn.heldPos }, { now, p });
-			return { live.r, live.t, true };
+			// (engine matrices map world to the piece; ReapplyTurn works with the drawn ones, their transposes)
+			const auto live = geom::ReapplyTurn({ a_turn.turnedR.Transposed(), a_turn.turnedPos }, { a_turn.heldR.Transposed(), a_turn.heldPos },
+				{ now.Transposed(), p });
+			return { live.r.Transposed(), live.t, true };
 		}
 
 		// A turn that is not a whole number of quarter turns about the ship's axes.
@@ -373,6 +376,7 @@ namespace sac::snap
 		// stack frame. Untouched parts get the game's answer.
 		bool CompatibleHook(void* a_nodeA, void* a_nodeB, std::uintptr_t a_callerRsp)
 		{
+			g_activity.fetch_add(1, std::memory_order_relaxed);
 			g_distScale2 = g_baseDist2;
 			// experimental: any node mates with any node (equipment, top / bottom / side nodes...); the
 			// distance check right after this is all that decides
@@ -723,6 +727,7 @@ namespace sac::snap
 		// Diagnostics: logs the move the snap step applies to the held parts, then lets the game apply it.
 		void ApplyMoveHook(std::uintptr_t a_builder, const float* a_move)
 		{
+			g_activity.fetch_add(1, std::memory_order_relaxed);
 			if (RecentAcross() && a_move) {
 				g_stepLogs.fetch_add(1);
 				const auto* held = reinterpret_cast<const float*>(a_builder + 0x10);
@@ -917,6 +922,8 @@ namespace sac::snap
 	}
 
 	bool AnyNodeTypeAvailable() noexcept { return g_typeHooked.load(std::memory_order_acquire); }
+
+	std::uint64_t Activity() noexcept { return g_activity.load(std::memory_order_relaxed); }
 
 	void SetBuilderOpen(bool a_open) noexcept { g_inBuilder.store(a_open, std::memory_order_relaxed); }
 
@@ -1412,6 +1419,25 @@ namespace sac::snap
 			return -1;
 		}
 		return static_cast<int>((held[1] - held[0]) / 4);
+	}
+
+	std::optional<std::vector<int>> SelectionList()
+	{
+		const auto builder = g_builderObject.load(std::memory_order_relaxed);
+		if (!builder || IsBadReadPtr(reinterpret_cast<const void*>(builder + 0x120), 24)) {
+			return std::nullopt;
+		}
+		std::uintptr_t list[3]{};
+		std::memcpy(list, reinterpret_cast<const void*>(builder + 0x120), 24);
+		if (list[1] < list[0] || list[2] < list[1] || list[1] - list[0] > 4 * 4096 || ((list[1] - list[0]) & 3) ||
+			(list[0] && IsBadReadPtr(reinterpret_cast<const void*>(list[0]), list[1] - list[0]))) {
+			return std::nullopt;
+		}
+		std::vector<int> out((list[1] - list[0]) / 4);
+		if (!out.empty()) {
+			std::memcpy(out.data(), reinterpret_cast<const void*>(list[0]), out.size() * 4);
+		}
+		return out;
 	}
 
 	std::optional<std::vector<int>> SelectedEntries()

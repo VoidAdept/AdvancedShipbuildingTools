@@ -58,6 +58,8 @@ namespace sac
 		Mat3        originalLocal;
 		PanelState  panel;
 		Vec3        offset;  // shift of the model, ship axes, metres
+		float       scale{ 1.0f };  // the part's scale
+		bool        scaleLocked{ false };  // a part with an interior, and scaling those is off: the scale window is greyed
 		bool        hasPivot{ false };
 		Vec3        pivot;      // the point the model turns about, as it is now
 		std::string pivotHow;   // "joint", "centre", "origin", "node"
@@ -141,6 +143,7 @@ namespace sac
 		kSelectFormID,    // formID: control this module (picked from that list)
 		kPickHover,       // formID: the list row under the cursor (0: none) -- its part highlighted strongest
 		kPickClose,       // the list closed: its highlights come off
+		kSetScale,        // value: the selected part's scale (its pieces, their places and their 3D, about its origin)
 	};
 
 	// One request from the overlay; only the fields its type needs are filled in.
@@ -155,6 +158,7 @@ namespace sac
 		AxisAngles  nodeAngles;
 		std::uint32_t formID{ 0 };
 		Vec2          avoidMin, avoidMax;  // kSelectFormID: screen area the click must not land in (the list)
+		float         value{ 1.0f };       // kSetScale: the scale
 	};
 
 	class Runtime
@@ -166,6 +170,19 @@ namespace sac
 		void Install();
 
 		void Enqueue(const Command& a_command);
+		// From the game's load events (any thread): a reference's 3D was loaded; the home ship's or a scaled
+		// piece's means the scaled parts are checked.
+		void NoteShipLoad(std::uint32_t a_formID) noexcept
+		{
+			bool ours = a_formID == _homeShipID.load(std::memory_order_relaxed);
+			if (!ours) {
+				std::scoped_lock lock(_liveIDsLock);
+				ours = _liveIDs.contains(a_formID);
+			}
+			if (ours) {
+				_liveLoadSeenMs.store(::GetTickCount64());  // the same clock as NowMs
+			}
+		}
 
 		[[nodiscard]] FrameSnapshot Snapshot() const;
 
@@ -223,6 +240,9 @@ namespace sac
 			Mat3           rotWorldRotate;
 			Vec3           rotWorldTranslate;
 			bool           claimed{ false };  // while recapturing: already matched to a remade piece
+			std::uint16_t  scale100{ 100 };   // the reference's own scale (percent) as the builder made it
+			float          localScale{ 1.0f };  // its 3D's own scale as the builder made it
+			bool           effect{ false };     // an effect (engine flames...): moves with the scale, keeps its size
 		};
 
 		// A module the mod has taken control of: the selection, and every entry of the registry (turned,
@@ -271,6 +291,8 @@ namespace sac
 			Mat3        bakedR = Mat3::Identity();
 			Vec3        bakedT;
 			Vec3        offset;  // the model is shifted by this (ship axes); its attachment nodes are not
+			float       scale{ 1.0f };  // the part's size: its pieces, their places about the pivot, and their 3D
+			bool        hasInterior{ false };  // a hab, cockpit, bay or docker (by name): scaled only if allowed
 			Vec3        centreRel;  // with the pivot on the part's centre: that centre from pivot, original layout
 			Vec3        nodePivotRel;  // with the pivot on a chosen node: that node from pivot, original layout
 			// attachment nodes the player has pointed another way (about the part's own axes)
@@ -288,6 +310,7 @@ namespace sac
 			// the turn pulls apart must not move the hinge part-way through.
 			mutable bool hingeKnown{ false };
 			mutable Vec3 hingeRel;
+			[[nodiscard]] bool Scaled() const noexcept { return std::fabs(scale - 1.0f) > 1e-4f; }
 			[[nodiscard]] bool Baked() const noexcept { return bakedR.MaxAbsDiff(Mat3::Identity()) > 1e-6f || bakedT.Length() > 1e-5f; }
 		};
 
@@ -384,6 +407,12 @@ namespace sac
 		void                                                              ReadActiveNodes();
 		[[nodiscard]] bool IsActiveNode(std::uint32_t a_pieceFormID, std::uint32_t a_node) const;
 		std::unordered_map<std::uint32_t, GraphNode> _graph;  // by module root form ID
+		// A group picked up together (several parts in the builder's selection): turned as one piece about
+		// the joint of its top part (the leader, selected); the group's other tops follow it.
+		std::uint32_t                                _groupLeader{ 0 };
+		std::vector<std::uint32_t>                   _groupTops;     // the group's other parts (follow the leader)
+		std::vector<std::uint32_t>                   _groupMembers;  // every part of the group
+		std::size_t                                  _groupSize{ 0 };
 		std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> _adj;  // connections, by module root form ID
 		struct NodeLink
 		{
@@ -402,6 +431,10 @@ namespace sac
 		std::uint32_t                                _graphRoot{ 0 };
 		bool                                         _solveDirty{ false };
 		std::uint64_t                                _graphSignature{ 0 };
+		std::uint64_t                                _graphQuietSig{ 0 };   // parts and nodes in use at the last link read
+		std::uint64_t                                _graphActivity{ 0 };   // snap activity count then
+		std::uint64_t                                _graphReadMs{ 0 };
+		bool                                         _graphSettled{ false };  // that read came after things went quiet
 		std::uint64_t                                _lastGraphMs{ 0 };
 		int                                          _upkeepPhase{ 0 };  // which phase of the once-a-second upkeep runs next (0: none)
 		core::Profiler                               _prof;               // stage timings (diagnostics)
@@ -422,6 +455,22 @@ namespace sac
 		std::uint64_t                     _lastSyncMs{ 0 };
 		std::size_t                       _resolveCount{ 0 };  // candidates last time (resolve once the list has settled)
 		void                              ResolveShip();
+		// Part scale on the ship itself (outside the builder). The game builds the ship from its blueprint
+		// at each part's own size and does not keep a scale, so every scaled part's pieces are found on the
+		// live ship (through the blueprint's Part IDs) and scaled about the part's origin, then switched off
+		// and on: that rebuilds their 3D and collision at the new size.
+		void                              ApplyLiveScales(const char* a_why);
+		void                              CheckLiveScales();
+		std::array<std::uint64_t, 3>      _liveScaleAt{};            // after the builder closes, or a load
+		std::atomic<std::uint64_t>        _liveLoadSeenMs{ 0 };      // the ship or a cell loaded (NoteShipLoad)
+		std::atomic<std::uint32_t>        _homeShipID{ 0 };
+		std::mutex                        _liveIDsLock;
+		std::unordered_set<std::uint32_t> _liveIDs;  // the scaled live pieces' form IDs (for NoteShipLoad)
+		std::uint32_t                     _liveGeneration{ 0 };      // the co-save store's, when last applied
+		std::uintptr_t                    _liveCell{ 0 };            // the ship's cell, when last applied
+		std::vector<std::pair<std::uint32_t, std::uint16_t>> _liveScaled;  // live pieces scaled: form ID, scale written
+		std::vector<std::uint32_t>        _liveReenable;             // switched off, to switch on next frame
+		std::uint64_t                     _liveReenableAt{ 0 };
 		bool                              RestoreShifts();
 		void                              SyncCoSave(std::string_view a_why);
 		void                              UpdateNodeUse();
@@ -548,6 +597,7 @@ namespace sac
 		[[nodiscard]] bool                CandidateAlive(const Candidate& a_c) const;
 		[[nodiscard]] std::optional<Vec3> CandidatePosition(const Candidate& a_c) const;
 		[[nodiscard]] bool               IsRestricted(RE::TESObjectREFR* a_ref) const;
+		[[nodiscard]] bool               HasInterior(RE::TESObjectREFR* a_ref) const;
 		void                             Note(std::string a_text);
 
 		struct MenuEvent
@@ -695,6 +745,7 @@ namespace sac
 			PanelState                    panel;
 			Vec3                          offset;
 			std::vector<Target::NodeTurn> nodeTurns;
+			float                         scale{ 1.0f };
 		};
 		std::unordered_map<std::uint64_t, std::vector<ModuleState>> _history;
 		std::deque<std::uint64_t>                 _historyOrder;  // oldest first (capped)

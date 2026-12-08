@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.0
+
+New:
+- **Part scale.** A new Scale window under the position window: < and > (steps of 0.01, 0.05 or 0.25)
+  and Reset. A part is scaled about its origin, 0.25x to 4x, every piece of it. In the builder it is
+  drawn at the new size at once; on the ship itself each scaled part is rebuilt at its new size, so
+  its collision matches (after leaving the builder, after a load, and when the game loads the ship
+  again). Engine effects (flames and the like) move and grow with the part. Scales are kept in the
+  co-save, and Copy / Paste carry them too.
+- **Parts with an interior** (habs, cockpits, bays, dockers) are not scaled: their Scale window is
+  greyed out ("Module incompatible for scaling"). A new **Dangerous** section in the settings allows it
+  ([Dangerous] bScaleInteriorParts, off by default: the interior is not scaled with the part). Which
+  parts count: [Dangerous] sInteriorHints.
+- **Turn a selection as one piece.** Ctrl-click several parts: the rings move to the middle of the
+  selection and are drawn round all of it, and the turn controls (rings, arrows, typed angles) turn
+  every selected part, with anything attached further out, about that middle as one connected piece.
+
+Fixes:
+- Joining or turning a group that holds turned parts (groups built at different angles) no longer
+  drops connections: the snap code now moves the turned parts' attachment points with the whole
+  selection, its turn included, instead of following only the drag's distance.
+- Co-saves are written again: the game's "save finished" event on 1.16.244 was missed, so shifts and
+  turned nodes were not kept in saves.
+- Saved edits (shifts, turned nodes, scales) are found again when the builder opens: the ship can sit
+  at another height in the builder than when they were recorded, and parts are now matched by model
+  and place (the game renumbers parts when a ship with parts removed is saved, so Part IDs can point at
+  other parts).
+- Leaving the builder without saving keeps scaled parts scaled.
+- The overlay's windows (now with the Scale window) still shrink together to fit one column.
+
+Faster (with thanks to DosSantos for the profiling):
+- While the add-part list (or the paint screen) is open, the mod's periodic re-reads wait, so the list
+  scrolls smoothly.
+- The snap graph skips re-reading every piece's links when no part was placed, moved or removed since
+  the last read (a full re-read still happens every 10 s, and always without the snap patch).
+- The ship model looks each node's link up directly instead of scanning every link per node.
+- Link reading uses one fixed buffer instead of an allocation per block.
+- The distance between linked nodes is only worked out with diagnostics on (only they use it).
+
 ## 0.1.2
 
 New in the axis window:

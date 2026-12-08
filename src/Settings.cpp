@@ -132,6 +132,8 @@ namespace sac
 		diagnostics = ReadBool(ini, "Debug", "bDiagnostics", d.diagnostics);
 		nativeSnap = ReadBool(ini, "Experimental", "bNativeSnap", d.nativeSnap);
 		anyNodeType = ReadBool(ini, "Experimental", "bAnyNodeType", d.anyNodeType);
+		scaleInteriors = ReadBool(ini, "Dangerous", "bScaleInteriorParts", d.scaleInteriors);
+		interiorHints = ReadString(ini, "Dangerous", "sInteriorHints", d.interiorHints);
 		snapDistanceScale = ReadFloat(ini, "Snap", "fDistanceScale", d.snapDistanceScale);
 		snapAngleTolerance = ReadFloat(ini, "Snap", "fAngleTolerance", d.snapAngleTolerance);
 
@@ -197,6 +199,8 @@ namespace sac
 		Write(ini, "Debug", "bDiagnostics", diagnostics ? "1" : "0");
 		Write(ini, "Experimental", "bNativeSnap", nativeSnap ? "1" : "0");
 		Write(ini, "Experimental", "bAnyNodeType", anyNodeType ? "1" : "0");
+		Write(ini, "Dangerous", "bScaleInteriorParts", scaleInteriors ? "1" : "0");
+		Write(ini, "Dangerous", "sInteriorHints", interiorHints);
 		Write(ini, "Snap", "fDistanceScale", std::format("{:.2f}", snapDistanceScale));
 		Write(ini, "Snap", "fAngleTolerance", std::format("{:.1f}", snapAngleTolerance));
 		static constexpr const char* kAxisKey[3]{ "X", "Y", "Z" };

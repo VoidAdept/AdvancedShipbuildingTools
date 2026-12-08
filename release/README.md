@@ -1,7 +1,7 @@
 # Advanced Shipbuilding Tools
 
-Turn ship parts on any axis in Starfield's ship builder, in steps from 1 to 90 degrees, with rings
-on the part and a panel of values. Parts snap onto turned parts' attachment points, keep their
+Turn and scale ship parts in Starfield's ship builder: any axis, in steps from 1 to 90 degrees, with
+rings on the part and a panel of values. Parts snap onto turned parts' attachment points, keep their
 turns through Save & Exit, and follow the part they hang on.
 
 ## Requirements (install separately)
@@ -39,6 +39,10 @@ In the ship builder, select a part: the rings and the axis panel appear.
 - **Padlock** at the end of a row: locks that turn or shift axis, so nothing changes it until it's
   unlocked.
 - The builder's **undo / redo** bring back turns, shifts and turned nodes as they were at that step.
+- **Scale** window: < and > change the selected part's size (0.25x to 4x), Step changes how much,
+  Reset puts it back. Parts with an interior (habs, cockpits, bays, dockers) are greyed out unless
+  allowed under Dangerous in the settings.
+- **Ctrl-click** several parts to turn them together as one piece, about their middle.
 - **H** shows or hides the rotation and offset controls (rings, shift arrows, axis and position
   windows); the key can be changed in the settings.
 - Settings: open the SFSE Menu Framework (F1) -> Advanced Shipbuilding Tools.

@@ -38,7 +38,8 @@ namespace sac::cosave
 		Vec3                 angle;      // root reference's angle, radians
 		Vec3                 offset;     // model shift
 		std::vector<NodeRec> nodes;
-		[[nodiscard]] bool   HasState() const noexcept { return offset.Length() > 1e-4f || !nodes.empty(); }
+		float                scale{ 1.0f };  // the part's scale
+		[[nodiscard]] bool   HasState() const noexcept { return offset.Length() > 1e-4f || !nodes.empty() || std::fabs(scale - 1.0f) > 1e-4f; }
 	};
 
 	struct ShipState

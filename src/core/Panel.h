@@ -155,6 +155,39 @@ namespace sac
 		float               scale{ 1.0f };
 	};
 
+	// The scale window: the selected part's size (a factor), with < and >, Reset and Step.
+	enum class ScaleAction : std::uint8_t
+	{
+		kNone,
+		kDec,
+		kInc,
+		kReset,
+		kStep,
+		kBackground
+	};
+
+	struct ScaleLayout
+	{
+		Rect  frame;
+		Rect  title;
+		Rect  label;
+		Rect  dec;
+		Rect  value;
+		Rect  inc;
+		Rect  reset;
+		Rect  step;
+		float scale{ 1.0f };
+	};
+
+	inline constexpr float kMinPartScale = 0.25f;
+	inline constexpr float kMaxPartScale = 4.0f;
+
+	[[nodiscard]] ScaleAction HitScale(const ScaleLayout& a_layout, Vec2 a_cursor) noexcept;
+	// 0.01 -> 0.05 -> 0.25 -> 0.01
+	[[nodiscard]] float NextScaleStep(float a_step) noexcept;
+	// a_value nudged by a_steps steps, on the step's grid, kept within the limits
+	[[nodiscard]] float StepScale(float a_value, float a_step, int a_steps) noexcept;
+
 	struct ExperimentalLayout
 	{
 		Rect                frame;
@@ -222,6 +255,7 @@ namespace sac
 	{
 		PanelLayout        axis;
 		PositionLayout     position;
+		ScaleLayout        size;  // the scale window
 		NodeLayout         node;
 		ExperimentalLayout experimental;
 		bool               showNodes{ false };

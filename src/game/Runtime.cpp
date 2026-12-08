@@ -53,6 +53,7 @@
 #include "core/ShipGeometry.h"
 
 #include <fstream>
+#include <tuple>
 #include <sstream>
 
 namespace sac
@@ -429,6 +430,50 @@ namespace sac
 			return v[0];
 		}
 
+		// A reference's own scale: an integer percentage at +0xD0 on 1.16.244 (what the game builds its 3D and
+		// collision from). Read and written only on that version.
+		constexpr std::size_t kRefScaleOffset = 0xD0;
+
+		std::uint16_t RefScale100(const RE::TESObjectREFR* a_ref)
+		{
+			std::uint16_t pct = 100;
+			if (game::IsReferenceVersion()) {
+				std::memcpy(&pct, reinterpret_cast<const std::uint8_t*>(a_ref) + kRefScaleOffset, sizeof(pct));
+			}
+			return pct;
+		}
+
+		void SetRefScale100(RE::TESObjectREFR* a_ref, std::uint16_t a_pct)
+		{
+			if (game::IsReferenceVersion()) {
+				std::memcpy(reinterpret_cast<std::uint8_t*>(a_ref) + kRefScaleOffset, &a_pct, sizeof(a_pct));
+			}
+		}
+
+		// An effect (engine flames and the like: a movable static with a particle effect, named ..._FX_...).
+		// Particles do not scale, and switching the reference off and on loses the effect: such a piece only
+		// moves with its part's scale, at its own size.
+		bool IsEffectPiece(const RE::TESObjectREFR* a_ref)
+		{
+			std::string name;
+			if (const auto obj = a_ref->Get3D()) {
+				name = NodeName(obj.get());
+			}
+			if (const auto* b = SafeBase(a_ref); b && name.find("FX") == std::string::npos) {
+				name += " " + SafeEditorID(b);
+			}
+			for (auto& ch : name) {
+				ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+			}
+			return name.find("_FX_") != std::string::npos || name.find("FX_") == 0 || name.find(" FX_") != std::string::npos ||
+			       name.find("_FX") != std::string::npos;
+		}
+
+		std::uint16_t ScaledPercent(std::uint16_t a_pct, float a_scale)
+		{
+			return static_cast<std::uint16_t>(std::clamp(std::lround(static_cast<float>(a_pct) * a_scale), 1L, 1000L));
+		}
+
 		// "EditorID (FormID)" for the log.
 		std::string FormLabel(const RE::TESForm* a_form)
 		{
@@ -629,10 +674,12 @@ namespace sac
 			return cosave::SamePose(a.pos, a.angle, b.pos, b.angle);
 		}
 
-		// The same part instance AND sitting in the same place with the same angle.
+		// The same model sitting in the same place with the same angle: the same part. Part IDs are not
+		// compared: the game renumbers parts when the builder saves a ship with parts removed, so a recorded
+		// Part ID can name a different part later.
 		bool SameModuleAndPose(const cosave::ModuleRec& a, const cosave::ModuleRec& b)
 		{
-			return SameModule(a, b) && cosave::SamePose(a.pos, a.angle, b.pos, b.angle);
+			return a.base == b.base && cosave::SamePose(a.pos, a.angle, b.pos, b.angle);
 		}
 
 		// The main scene camera, through the game's world root (Main::WorldRoot, Address Library ID 887308;
@@ -665,6 +712,21 @@ namespace sac
 
 		// Receives the game's "menu opened / closed" events and forwards them to the Runtime, which queues
 		// them (they arrive on engine threads) and handles them on the next Tick.
+		// The game loading 3D: the home ship's own (it was loaded back in, e.g. a new area), or a scaled
+		// piece's. Only noted here; the game thread checks the scaled parts once loading has gone quiet.
+		// (No cell-loaded event: its Address Library ID is unknown for this game version.)
+		class ShipLoadSink final : public RE::BSTEventSink<RE::TESObjectLoadedEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent& a_event, RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override
+			{
+				if (a_event.loaded) {
+					Runtime::Get().NoteShipLoad(a_event.formID);
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+
 		class MenuSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 		{
 		public:
@@ -713,6 +775,19 @@ namespace sac
 		}
 
 		cosave::Install();
+
+		{
+			static ShipLoadSink loads;
+			// checked first: a missing Address Library ID is fatal in CommonLibSF's own lookup
+			if (game::ById(64151) != 0) {
+				if (auto* src = RE::TESObjectLoadedEvent::GetEventSource()) {
+					src->RegisterSink(&loads);
+					REX::INFO("Part scale: watching for the ship being loaded back in");
+				}
+			} else {
+				REX::WARN("Part scale: the object-loaded event is not in this game version's Address Library; scaled parts are put back after a load or leaving the builder only");
+			}
+		}
 
 		if (const auto* tasks = SFSE::GetTaskInterface()) {
 			tasks->AddPermanentTask([] { Runtime::Get().Tick(); });
@@ -804,6 +879,8 @@ namespace sac
 	// selection, turned parts) -- the builder makes fresh references every time it opens.
 	void Runtime::HandleBuilderOpened(const std::string& a_menu)
 	{
+		_liveScaleAt = {};
+		_liveScaled.clear();
 		_builderMenu = a_menu;
 		_openedAtMs = NowMs();
 		_autoScanned = false;
@@ -849,6 +926,7 @@ namespace sac
 		_templateNodes.clear();
 		_solveDirty = false;
 		_graphSignature = 0;
+		_graphSettled = false;
 		_lastGraphMs = 0;
 		_cockpitScore.clear();
 		_graphReported = false;
@@ -900,6 +978,9 @@ namespace sac
 				rec.hasPartID ? std::to_string(rec.partID) : "-", rec.label, rec.angle.x * kRadToDeg,
 				rec.angle.y * kRadToDeg, rec.angle.z * kRadToDeg);
 		}
+		// scaled parts: put their scale on the ship the game builds from the blueprint (and again a bit later,
+		// in case the ship is still being made)
+		_liveScaleAt = { NowMs() + 1500, NowMs() + 5000, NowMs() + 12000 };
 		// Check the saved blueprint once the game has written it back (and again a bit later).
 		if (Settings::Get().readBlueprintCells && Settings::Get().diagnostics) {
 			_blueprintDumpAt = { NowMs() + 4000, NowMs() + 20000 };
@@ -951,6 +1032,10 @@ namespace sac
 				at = 0;
 				DumpHomeBlueprint("after the builder closed");
 			}
+		}
+
+		if (!_builderOpen.load(std::memory_order_acquire)) {
+			CheckLiveScales();
 		}
 
 		if (!_builderOpen.load(std::memory_order_acquire)) {
@@ -1006,10 +1091,14 @@ namespace sac
 			}
 		}
 
+		// While the add-part list (or the paint screen) is open nothing is placed or moved: the periodic
+		// re-reads wait (scrolling the list stays smooth); an upkeep already under way finishes.
+		const bool listOpen = _builderModeKnown && (_builderMode == kAddPartMode || _builderMode == kPaintMode);
+
 		// Parts come and go while building; re-read the working cells about once a second (not on a frame
 		// where an upkeep phase runs).
 		bool busyFrame = false;
-		if (_upkeepPhase == 0 && NowMs() - _lastPartsMs > 1000) {
+		if (_upkeepPhase == 0 && !listOpen && NowMs() - _lastPartsMs > 1000) {
 			Timer t(a_prof, "collect parts");
 			busyFrame = true;
 			if (!_workCells.empty()) {
@@ -1021,7 +1110,7 @@ namespace sac
 		// The working cells may not be reachable yet when the builder first opens; retry a few times.
 		// (keeps trying every 5 s while the builder is open: the ship selection screen and slow ship
 		// loads both delay the working cell; a scan costs about 20 ms)
-		if (_autoDumped && !_scanJob && _workCells.empty() && NowMs() - _lastCellScanMs > 5000) {
+		if (_autoDumped && !_scanJob && !listOpen && _workCells.empty() && NowMs() - _lastCellScanMs > 5000) {
 			++_cellRetries;
 			_lastCellScanMs = NowMs();  // (a sliced scan sets it again when it finishes)
 			Timer t(a_prof, "cell rescan");
@@ -1029,7 +1118,7 @@ namespace sac
 		}
 
 		// No camera, no picking or rings: keep looking (deep scans, a short hitch each, every 4 s).
-		if (_autoDumped && !_scanJob && _cameras.empty() && _cameraRetries < 8 && NowMs() - _lastCellScanMs > 4000) {
+		if (_autoDumped && !_scanJob && !listOpen && _cameras.empty() && _cameraRetries < 8 && NowMs() - _lastCellScanMs > 4000) {
 			++_cameraRetries;
 			Timer t(a_prof, "camera rescan");
 			ScanCameras();
@@ -1040,7 +1129,7 @@ namespace sac
 		}
 
 		// The once-a-second upkeep, one phase per frame.
-		if (_upkeepPhase == 0 && !busyFrame && NowMs() - _lastGraphMs > 1000 && !_candidates.empty()) {
+		if (_upkeepPhase == 0 && !busyFrame && !listOpen && NowMs() - _lastGraphMs > 1000 && !_candidates.empty()) {
 			_lastGraphMs = NowMs();
 			_upkeepPhase = 1;
 		}
@@ -1231,6 +1320,22 @@ namespace sac
 							next.pivotCentre ? std::string("its own centre") :
 							next.pivotNode >= 0 ? std::format("node {} (ID {})", PivotNodeName(next.pivotNode), PivotNodes()[static_cast<std::size_t>(next.pivotNode)].id) :
 												  std::string("its joint")));
+					}
+				}
+				break;
+			case CommandType::kSetScale:
+				{
+					if (!_target.captured || _target.isNode) {
+						break;
+					}
+					const float next = std::clamp(std::round(cmd.value * 100.0f) / 100.0f, kMinPartScale, kMaxPartScale);
+					if (_target.hasInterior && !Settings::Get().scaleInteriors && std::fabs(next - 1.0f) > 1e-4f) {
+						Note(std::format("{} has an interior: scaling it is off (mod settings, Dangerous)", _target.label));
+						break;
+					}
+					if (std::fabs(next - _target.scale) > 1e-4f) {
+						_target.scale = next;
+						ApplyToTarget();
 					}
 				}
 				break;
@@ -1720,6 +1825,7 @@ namespace sac
 		}
 		_hadModules = !_candidates.empty();
 		_graphSignature = 0;
+		_graphSettled = false;
 		_lastGraphMs = 0;  // rebuild the snap graph now
 		if (!_snapLogged && !_candidates.empty() && Settings::Get().diagnostics) {
 			_snapLogged = true;
@@ -2093,6 +2199,39 @@ namespace sac
 	// Parts named in the INI's restricted list (by default habs, cockpits, bays, dockers and landing gear,
 	// whose interiors and functions expect the builder's own orientations) can be locked to 90-degree
 	// steps. Matching is a case-insensitive "name contains" test against the part's editor ID and model.
+	// A part with an interior (rooms you walk through): by name, like IsRestricted, from the [Dangerous]
+	// hints list; checked whether or not 90-degree locking is on.
+	bool Runtime::HasInterior(RE::TESObjectREFR* a_ref) const
+	{
+		if (!a_ref) {
+			return false;
+		}
+		auto edid = SafeEditorID(SafeBase(a_ref));
+		if (const auto obj = a_ref->Get3D()) {
+			edid += " " + NodeName(obj.get());
+		}
+		const auto       name = Lower(edid);
+		std::string_view hints = Settings::Get().interiorHints;
+		while (!name.empty() && !hints.empty()) {
+			const auto comma = hints.find(',');
+			auto       hint = hints.substr(0, comma);
+			while (!hint.empty() && hint.front() == ' ') {
+				hint.remove_prefix(1);
+			}
+			while (!hint.empty() && hint.back() == ' ') {
+				hint.remove_suffix(1);
+			}
+			if (!hint.empty() && name.find(Lower(hint)) != std::string::npos) {
+				return true;
+			}
+			if (comma == std::string_view::npos) {
+				break;
+			}
+			hints.remove_prefix(comma + 1);
+		}
+		return false;
+	}
+
 	bool Runtime::IsRestricted(RE::TESObjectREFR* a_ref) const
 	{
 		const auto& settings = Settings::Get();
@@ -2334,6 +2473,7 @@ namespace sac
 		                    reinterpret_cast<RE::TESObjectREFR*>(_target.primary) :
 		                    TargetRef();
 		_target.panel.restricted = primary ? IsRestricted(primary) : false;
+		_target.hasInterior = primary ? HasInterior(primary) : false;
 		if (_target.inferred) {
 			// Rotated in an earlier session: show it, and keep it (and its default pose) registered.
 			// (it hinges on its joint like any other part: the builder keeps the joint attached anyway)
@@ -2409,6 +2549,10 @@ namespace sac
 			const Affine before = ChainFor(_target.formID, true);
 			const auto   key = ModuleKey(_target.formID);
 			std::vector<std::uint32_t> stack(_graph[_target.formID].children.begin(), _graph[_target.formID].children.end());
+			// a group's other tops (it touches the ship in several places) follow too, with what hangs off them
+			if (_groupLeader == _target.formID) {
+				stack.insert(stack.end(), _groupTops.begin(), _groupTops.end());
+			}
 			std::size_t added = 0;
 			while (!stack.empty() && !key.empty()) {
 				const auto id = stack.back();
@@ -2634,11 +2778,14 @@ namespace sac
 			now.baseID = BaseFormID(ref);
 			now.position = FromNi(ref->GetPosition());
 			now.angle = FromNi(ref->GetAngle());
+			now.scale100 = RefScale100(ref);
+			now.effect = IsEffectPiece(ref);
 			const auto obj = ref->Get3D();
 			if (obj) {
 				now.has3D = true;
 				now.worldRotate = FromNi(obj->world.rotate);
 				now.worldTranslate = FromNi(obj->world.translate);
+				now.localScale = obj->local.scale;
 			}
 			// Still turned the way the mod left it? Then the builder at most moved it (dragging a
 			// module moves its pieces every frame): shift the captured original by the same amount and
@@ -2961,7 +3108,8 @@ namespace sac
 				return false;
 			}
 			for (std::size_t i = 0; i < a.size(); ++i) {
-				if (a[i].key != b[i].key || !SameEdits(a[i].panel, a[i].offset, a[i].nodeTurns, b[i].panel, b[i].offset, b[i].nodeTurns)) {
+				if (a[i].key != b[i].key || !SameEdits(a[i].panel, a[i].offset, a[i].nodeTurns, b[i].panel, b[i].offset, b[i].nodeTurns) ||
+					std::fabs(a[i].scale - b[i].scale) > 1e-4f) {
 					return false;
 				}
 			}
@@ -3044,10 +3192,10 @@ namespace sac
 				continue;
 			}
 			const Target* t = _target.captured && _target.formID == c.formID ? &_target : RegistryFind(c.formID);
-			if (!t || !t->present || (t->panel.angles.IsZero() && t->offset.Length() < 1e-4f && t->nodeTurns.empty())) {
+			if (!t || !t->present || (t->panel.angles.IsZero() && t->offset.Length() < 1e-4f && t->nodeTurns.empty() && !t->Scaled())) {
 				continue;
 			}
-			out.push_back({ ModuleKeyFor(c), t->panel, t->offset, t->nodeTurns });
+			out.push_back({ ModuleKeyFor(c), t->panel, t->offset, t->nodeTurns, t->scale });
 		}
 		std::ranges::sort(out, {}, &ModuleState::key);
 		return out;
@@ -3067,17 +3215,20 @@ namespace sac
             const Vec3       offset = t.offset;
             const auto       nodes = t.nodeTurns;
             const bool       restricted = t.panel.restricted;
+            const float      scale = t.scale;
             if (m) {
                 t.panel = m->panel;
                 t.panel.restricted = restricted;
                 t.offset = m->offset;
                 t.nodeTurns = m->nodeTurns;
+                t.scale = m->scale;
             } else {
                 t.panel.angles = {};
                 t.offset = {};
                 t.nodeTurns.clear();
+                t.scale = 1.0f;
             }
-            if (!SameEdits(t.panel, t.offset, t.nodeTurns, before, offset, nodes)) {
+            if (!SameEdits(t.panel, t.offset, t.nodeTurns, before, offset, nodes) || std::fabs(t.scale - scale) > 1e-4f) {
                 ++changed;
                 t.hingeKnown = false;
             }
@@ -3091,7 +3242,7 @@ namespace sac
 			const auto it = wanted.find(key);
 			const ModuleState* m = it == wanted.end() ? nullptr : it->second;
 			if (auto* t = RegistryFind(c.formID)) {
-				if (!m && !t->followKey.empty() && t->panel.angles.IsZero() && t->offset.Length() < 1e-4f && t->nodeTurns.empty()) {
+				if (!m && !t->followKey.empty() && t->panel.angles.IsZero() && t->offset.Length() < 1e-4f && t->nodeTurns.empty() && !t->Scaled()) {
 					continue;  // only following another part: it follows again by itself
 				}
 				put(*t, m);
@@ -3100,6 +3251,7 @@ namespace sac
 					_target.panel = t->panel;
 					_target.offset = t->offset;
 					_target.nodeTurns = t->nodeTurns;
+					_target.scale = t->scale;
 					_target.hingeKnown = false;
 				}
 			} else if (m) {
@@ -3506,6 +3658,11 @@ namespace sac
 	// Makes a module the selection (a_why is for the log).
 	void Runtime::SelectModule(std::uintptr_t a_ref, std::string_view a_why)
 	{
+		// a new selection ends a group (FollowBuilderSelection sets it again for a group)
+		_groupLeader = 0;
+		_groupTops.clear();
+		_groupMembers.clear();
+		_groupSize = 0;
 		_selectedModule = a_ref;
 		if (_target.ref == a_ref) {
 			return;
@@ -4390,8 +4547,8 @@ namespace sac
 					if (block < 0x10000 || (block & 7) || !rtti::ClassName(reinterpret_cast<const void*>(block)).empty()) {
 						continue;
 					}
-					std::vector<std::uint64_t> t(256);
-					std::size_t                got = t.size() * 8;
+					std::array<std::uint64_t, 256> t;  // 2 KB on the stack, not a fresh allocation per block
+					std::size_t                    got = t.size() * 8;
 					while (got >= 64 && !rtti::SafeCopy(block, t.data(), got)) {
 						got /= 2;
 					}
@@ -4562,6 +4719,29 @@ namespace sac
 	//      the neighbour holding it (the builder would pull it back).
 	void Runtime::BuildSnapGraph()
 	{
+		// Reading every piece's links is most of this pass's cost, and nearly always finds nothing new.
+		// Links only change when a part is placed, moved or removed: the parts (signature), the nodes in
+		// use (the builder's part table) and the snap patch's count of snap searches and moves. When none
+		// changed since a read that was itself made after things went quiet, the read is skipped (still
+		// done every 10 s to be safe; always without the snap patch).
+		std::uint64_t quiet = _partsSignature ^ (std::uint64_t(_candidates.size()) << 52);
+		for (const auto& [piece, nodes] : _activeNodes) {
+			std::uint64_t h = piece;
+			for (const auto n : nodes) {
+				h += (std::uint64_t(n) + 1) * 0x9E3779B97F4A7C15ull;  // order-free
+			}
+			quiet ^= h * 1099511628211ull;
+		}
+		const std::uint64_t activity = snap::Installed() ? snap::Activity() : 0;
+		const bool          same = snap::Installed() && quiet == _graphQuietSig && activity == _graphActivity;
+		if (same && _graphSettled && !_graph.empty() && NowMs() - _graphReadMs < 10000) {
+			return;
+		}
+		_graphSettled = same;  // this read is made with nothing moving since the last one
+		_graphQuietSig = quiet;
+		_graphActivity = activity;
+		_graphReadMs = NowMs();
+
 		// which module every reference belongs to (links name a reference in the other module)
 		std::unordered_map<std::uint32_t, std::uint32_t>  owner;
 		std::unordered_map<std::uint32_t, std::uintptr_t> address;
@@ -4920,6 +5100,7 @@ namespace sac
 		m.angle = FromNi(root->GetAngle());
 		if (const auto* t = RegistryFind(a_c.formID); t && t->present) {
 			m.offset = t->offset;
+			m.scale = t->scale;
 			for (const auto& n : t->nodeTurns) {
 				cosave::NodeRec r{ n.pieceBase, n.pieceLocal, n.node, n.angles };
 				if (!n.hasLocal) {
@@ -4975,6 +5156,45 @@ namespace sac
 				live.push_back(std::move(*m));
 			}
 		}
+		// The builder does not always hold the ship at the same height (or place): a record made in another
+		// builder session can sit a fixed way off this one. The offset most parts agree on (same Part ID and
+		// model, to 1 cm) is put on the record before it is compared.
+		const auto frameShift = [&](const std::vector<cosave::ModuleRec>& a_state) {
+			std::map<std::tuple<int, int, int>, int> votes;
+			for (const auto& m : a_state) {
+				if (!m.hasPart) {
+					continue;
+				}
+				for (const auto& l : live) {
+					if (l.hasPart && l.part == m.part && l.base == m.base) {
+						const Vec3 d = l.pos - m.pos;
+						++votes[{ static_cast<int>(std::lround(d.x * 100)), static_cast<int>(std::lround(d.y * 100)), static_cast<int>(std::lround(d.z * 100)) }];
+						break;
+					}
+				}
+			}
+			if (votes.empty()) {
+				return Vec3{};
+			}
+			const auto best = std::ranges::max_element(votes, {}, [](const auto& v) { return v.second; });
+			return Vec3{ std::get<0>(best->first) / 100.0f, std::get<1>(best->first) / 100.0f, std::get<2>(best->first) / 100.0f };
+		};
+		const auto shifted = [](std::vector<cosave::ModuleRec> a_state, Vec3 a_by) {
+			for (auto& m : a_state) {
+				m.pos = m.pos + a_by;
+			}
+			return a_state;
+		};
+		auto ships = cosave::Ships();
+		for (auto& sr : ships) {
+			const Vec3 by = frameShift(sr.cur.modules.empty() ? sr.prev.modules : sr.cur.modules);
+			if (by.Length() > 0.005f) {
+				REX::INFO("Ship record {}: the builder holds the ship ({:.2f} {:.2f} {:.2f}) off where it was recorded; allowed for", sr.uid, by.x, by.y,
+					by.z);
+				sr.cur.modules = shifted(std::move(sr.cur.modules), by);
+				sr.prev.modules = shifted(std::move(sr.prev.modules), by);
+			}
+		}
 		const auto score = [&](const std::vector<cosave::ModuleRec>& a_state) {
 			int n = 0;
 			for (const auto& m : a_state) {
@@ -4984,7 +5204,6 @@ namespace sac
 			}
 			return n;
 		};
-		const auto                ships = cosave::Ships();
 		const cosave::ShipRec*    chosen = nullptr;
 		std::string               how;
 		for (const auto& s : ships) {
@@ -5000,7 +5219,9 @@ namespace sac
 			for (const auto& s : ships) {
 				const int         sc = std::max(score(s.cur.modules), score(s.prev.modules));
 				const std::size_t size = std::max(s.cur.modules.size(), s.prev.modules.size());
-				if (sc >= 3 && static_cast<std::size_t>(sc) * 5 >= size * 4 && sc > best) {
+				// half the record is enough: a different ship's record matches next to nothing, while parts still
+				// loading and parts the game has re-placed since can leave a fair share of this ship's unmatched
+				if (sc >= 3 && static_cast<std::size_t>(sc) * 2 >= size && sc > best) {
 					best = sc;
 					chosen = &s;
 					how = std::format("by its parts ({} of {})", sc, size);
@@ -5012,15 +5233,333 @@ namespace sac
 		if (!chosen) {
 			_shipUid = cosave::NewUid();
 			REX::INFO("Ship {:08X} (base {:08X}, {} parts): nothing recorded for it in this save", _shipRef, _shipBase, live.size());
+			// why not: each record's match, and a few of its parts beside this ship's part of the same Part ID
+			const auto withID = std::ranges::count_if(live, [](const cosave::ModuleRec& l) { return l.hasPart; });
+			for (const auto& sr : ships) {
+				REX::INFO("  record {}: {} parts as left ({} match), {} as opened ({} match); this ship has {} parts with a Part ID", sr.uid,
+					sr.cur.modules.size(), score(sr.cur.modules), sr.prev.modules.size(), score(sr.prev.modules), withID);
+				int shown = 0;
+				for (const auto& m : sr.cur.modules) {
+					if (!m.hasPart || shown >= 6) {
+						continue;
+					}
+					++shown;
+					const auto l = std::ranges::find_if(live, [&](const cosave::ModuleRec& x) { return x.hasPart && x.part == m.part; });
+					if (l == live.end()) {
+						REX::INFO("    part {} base {:08X} at ({:.3f} {:.3f} {:.3f}): no part with that Part ID here", m.part, m.base, m.pos.x, m.pos.y, m.pos.z);
+						continue;
+					}
+					REX::INFO("    part {} base {:08X} at ({:.3f} {:.3f} {:.3f}) angle ({:.4f} {:.4f} {:.4f}); here base {:08X} at ({:.3f} {:.3f} {:.3f}) "
+							  "angle ({:.4f} {:.4f} {:.4f})",
+						m.part, m.base, m.pos.x, m.pos.y, m.pos.z, m.angle.x, m.angle.y, m.angle.z, l->base, l->pos.x, l->pos.y, l->pos.z, l->angle.x,
+						l->angle.y, l->angle.z);
+				}
+			}
 			return;
 		}
 		_shipUid = chosen->uid;
+		{
+			// the recorded parts not found here as recorded (for the log): model, place and why
+			std::string missing;
+			int         n = 0;
+			for (const auto& m : chosen->cur.modules) {
+				if (std::ranges::any_of(live, [&](const cosave::ModuleRec& l) { return SameModuleAndPose(m, l); })) {
+					continue;
+				}
+				if (++n > 12) {
+					continue;
+				}
+				const auto same = std::ranges::find_if(live, [&](const cosave::ModuleRec& l) { return SameModule(m, l); });
+				missing += std::format(" [{} {:08X} ({:.2f} {:.2f} {:.2f}){}{}]", m.hasPart ? std::to_string(m.part) : "new", m.base, m.pos.x, m.pos.y,
+					m.pos.z, m.HasState() ? " edited" : "",
+					same != live.end() ? std::format(" here at ({:.2f} {:.2f} {:.2f})", same->pos.x, same->pos.y, same->pos.z) : " not here");
+			}
+			if (n) {
+				REX::INFO("Ship record {}: {} recorded parts not found as recorded:{}{}", chosen->uid, n, missing, n > 12 ? " ..." : "");
+			}
+		}
 		const int  cur = score(chosen->cur.modules), prev = score(chosen->prev.modules);
 		const bool usePrev = prev > cur;  // left without saving: the ship is as it was opened
 		_restoreFrom = usePrev ? chosen->prev.modules : chosen->cur.modules;
 		_restoreAlt = usePrev ? chosen->cur.modules : chosen->prev.modules;
 		REX::INFO("Ship {:08X} (base {:08X}, {} parts): record found {}; parts as left last time {}, as opened last time {}: using {}", _shipRef,
 			_shipBase, live.size(), how, cur, prev, usePrev ? "as opened (changes were not saved)" : "as left");
+	}
+
+	// =====================================================================================================
+	// Part scale on the ship itself
+	// =====================================================================================================
+	//
+	// Outside the builder the ship is its parts placed as references in the world, built from the ship's
+	// blueprint at each part's own size: the game keeps no scale (one written into the blueprint is gone
+	// after a save). So each scaled part's pieces are found on the live ship and scaled there:
+	//   * the part's pieces in the blueprint carry its Part ID (a part placed this session gets one when the
+	//     builder closes; it is found by its main model at its place);
+	//   * the blueprint is in the ship's frame, a fixed offset from the builder's (the builder holds the ship
+	//     a little higher): the models that appear once in a part, in both, agree on it;
+	//   * blueprint -> world is the ship's place and turn; each blueprint piece is the live reference of the
+	//     same model at that spot;
+	//   * each is scaled about the part's origin (its root, as the builder had it), and switched off and on
+	//     the next frame, which rebuilds its 3D and collision at the new size.
+	// Done when the builder closes, after a load, and whenever a check finds a scaled piece gone or reset
+	// (the ship's 3D unloaded and loaded again, e.g. a new area).
+
+	void Runtime::ApplyLiveScales(const char* a_why)
+	{
+		if (!game::IsReferenceVersion()) {
+			return;
+		}
+		// the scaled parts, as the co-save store has them (the ship as the builder left it)
+		std::vector<cosave::ModuleRec> scaled, all;
+		for (const auto& ship : cosave::Ships()) {
+			for (const auto& m : ship.cur.modules) {
+				all.push_back(m);
+				if (std::fabs(m.scale - 1.0f) > 1e-4f) {
+					scaled.push_back(m);
+				}
+			}
+		}
+		_liveGeneration = cosave::Generation();
+		if (scaled.empty()) {
+			_liveScaled.clear();
+			return;
+		}
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetHomeShip() : nullptr;
+		auto* shipBase = ship ? SafeBase(ship.get()) : nullptr;
+		if (!ship || !ship->parentCell || !ship->Get3D() || !shipBase || !rtti::IsA(shipBase, "BGSGenericBaseForm")) {
+			return;  // not loaded yet: the check tries again
+		}
+		_liveCell = reinterpret_cast<std::uintptr_t>(ship->parentCell);
+		_homeShipID.store(ship->GetFormID());
+		// the blueprint: each piece's Part ID, model, place (ship frame) and own scale
+		struct BP
+		{
+			std::uint32_t part;
+			std::uint32_t base;
+			Vec3          pos;
+			std::uint16_t pct;
+		};
+		std::vector<BP> bp;
+		for (const auto& cell : static_cast<RE::BGSGenericBaseForm*>(shipBase)->GetBlueprintCells()) {
+			for (const auto r : CellReferences(reinterpret_cast<std::uintptr_t>(cell.get()))) {
+				if (!rtti::IsA(reinterpret_cast<const void*>(r), "TESObjectREFR")) {
+					continue;
+				}
+				const auto* ref = reinterpret_cast<const RE::TESObjectREFR*>(r);
+				if (const auto id = PartIDOf(ref)) {
+					bp.push_back({ *id, BaseFormID(ref), FromNi(ref->GetPosition()), RefScale100(ref) });
+				}
+			}
+		}
+		// builder frame -> blueprint frame: the offset the parts' main models agree on (to 1 cm), from the
+		// models found once in the record and once in the blueprint (Part IDs are not trusted: the game
+		// renumbers parts when a ship with parts removed is saved)
+		std::map<std::tuple<int, int, int>, int> votes;
+		for (const auto& m : all) {
+			if (std::ranges::count_if(all, [&](const cosave::ModuleRec& o) { return o.base == m.base; }) != 1) {
+				continue;
+			}
+			const BP* only = nullptr;
+			int       n = 0;
+			for (const auto& b : bp) {
+				if (b.base == m.base) {
+					only = &b;
+					++n;
+				}
+			}
+			if (n == 1) {
+				const Vec3 d = only->pos - m.pos;
+				++votes[{ static_cast<int>(std::lround(d.x * 100)), static_cast<int>(std::lround(d.y * 100)), static_cast<int>(std::lround(d.z * 100)) }];
+			}
+		}
+		if (votes.empty()) {
+			REX::INFO("Part scale ({}): the blueprint and the recorded parts do not line up; scale not applied", a_why);
+			return;
+		}
+		const auto best = std::ranges::max_element(votes, {}, [](const auto& v) { return v.second; });
+		const Vec3 delta{ std::get<0>(best->first) / 100.0f, std::get<1>(best->first) / 100.0f, std::get<2>(best->first) / 100.0f };
+		// the live ship: its cell's references, by model
+		std::unordered_multimap<std::uint32_t, RE::TESObjectREFR*> live;
+		for (const auto r : CellReferences(_liveCell)) {
+			if (rtti::IsA(reinterpret_cast<const void*>(r), "TESObjectREFR")) {
+				auto* ref = reinterpret_cast<RE::TESObjectREFR*>(r);
+				live.emplace(BaseFormID(ref), ref);
+			}
+		}
+		const Vec3 shipPos = FromNi(ship->GetPosition());
+		const auto sa = ship->GetAngle();
+		const Mat3 w = DrawnMatrix({ sa.x, sa.y, sa.z });
+		const auto liveAt = [&](std::uint32_t a_base, const Vec3& a_at, float a_within) -> RE::TESObjectREFR* {
+			RE::TESObjectREFR* hit = nullptr;
+			float              bestD = a_within;
+			const auto [lo, hi] = live.equal_range(a_base);
+			for (auto it = lo; it != hi; ++it) {
+				const float d = (FromNi(it->second->GetPosition()) - a_at).Length();
+				if (d < bestD) {
+					bestD = d;
+					hit = it->second;
+				}
+			}
+			return hit;
+		};
+		using disable_t = void (*)(RE::TESObjectREFR*);
+		const auto disable = game::ById(63387);
+		if (!disable) {
+			return;
+		}
+		std::vector<std::pair<std::uint32_t, std::uint16_t>> done;
+		std::size_t                                          rebuilt = 0, parts = 0;
+		for (const auto& m : scaled) {
+			// its Part ID now: the blueprint's for its main model at its place (the recorded one may be stale)
+			std::optional<std::uint32_t> part;
+			float                        bestD = 0.1f;
+			for (const auto& b : bp) {
+				const float d = (b.pos - (m.pos + delta)).Length();
+				if (b.base == m.base && d < bestD) {
+					bestD = d;
+					part = b.part;
+				}
+			}
+			if (!part) {
+				REX::INFO("Part scale ({}): a part at ({:.2f} {:.2f} {:.2f}) is not in the blueprint", a_why, m.pos.x, m.pos.y, m.pos.z);
+				continue;
+			}
+			// the blueprint frame either way round: the one that finds more pieces on the live ship
+			const auto pieces = [&](const Mat3& a_m) {
+				std::vector<std::pair<const BP*, RE::TESObjectREFR*>> out;
+				for (const auto& b : bp) {
+					if (b.part != *part) {
+						continue;
+					}
+					const Vec3 unscaled = shipPos + a_m * b.pos;
+					const Vec3 pivot = shipPos + a_m * (m.pos + delta);
+					// as built (at its own size), or as the mod left it (scaled)
+					auto* ref = liveAt(b.base, unscaled, 0.15f);
+					if (!ref) {
+						ref = liveAt(b.base, pivot + (unscaled - pivot) * m.scale, 0.15f);
+					}
+					if (ref && std::ranges::none_of(out, [&](const auto& o) { return o.second == ref; })) {
+						out.emplace_back(&b, ref);
+					}
+				}
+				return out;
+			};
+			auto       a = pieces(w);
+			auto       b = pieces(w.Transposed());
+			const bool useA = a.size() >= b.size();
+			const Mat3 mtx = useA ? w : w.Transposed();
+			auto&      found = useA ? a : b;
+			const Vec3 pivot = shipPos + mtx * (m.pos + delta);
+			std::size_t changed = 0;
+			std::size_t effects = 0;
+			for (const auto& [blue, ref] : found) {
+				const bool          effect = IsEffectPiece(ref);
+				const std::uint16_t pct = effect ? blue->pct : ScaledPercent(blue->pct, m.scale);
+				const Vec3          to = pivot + ((shipPos + mtx * blue->pos) - pivot) * m.scale;
+				done.emplace_back(ref->GetFormID(), pct);
+				if (RefScale100(ref) == pct && (FromNi(ref->GetPosition()) - to).Length() < 0.01f) {
+					const auto obj = effect ? ref->Get3D() : nullptr;
+					if (!obj || std::fabs(obj->local.scale - static_cast<float>(blue->pct) / 100.0f * m.scale) < 1e-3f) {
+						continue;  // already so
+					}
+				}
+				if (effect) {
+					// moved, not rebuilt (that loses the effect); its 3D moved with it and drawn at the part's
+					// scale (the reference's own size times it: the same however often this runs)
+					const Vec3 from = FromNi(ref->GetPosition());
+					ref->data.location = RE::NiPoint3{ to.x, to.y, to.z };
+					if (const auto obj = ref->Get3D()) {
+						obj->local.scale = static_cast<float>(blue->pct) / 100.0f * m.scale;
+						SetWorld(obj.get(), FromNi(obj->world.rotate), FromNi(obj->world.translate) + (to - from));
+					}
+					++effects;
+					continue;
+				}
+				SetRefScale100(ref, pct);
+				ref->data.location = RE::NiPoint3{ to.x, to.y, to.z };
+				reinterpret_cast<disable_t>(disable)(ref);
+				_liveReenable.push_back(ref->GetFormID());
+				++changed;
+			}
+			rebuilt += changed;
+			++parts;
+			REX::INFO("Part scale ({}): part {} x{:.2f}: {} pieces on the ship, {} rebuilt at the new size, {} effects moved", a_why, *part, m.scale,
+				found.size(), changed, effects);
+		}
+		_liveScaled = std::move(done);
+		{
+			std::scoped_lock lock(_liveIDsLock);
+			_liveIDs.clear();
+			for (const auto& [id, pct] : _liveScaled) {
+				_liveIDs.insert(id);
+			}
+		}
+		if (!_liveReenable.empty()) {
+			_liveReenableAt = NowMs() + 250;
+		}
+		(void)rebuilt;
+		(void)parts;
+	}
+
+	// Outside the builder, every frame: switches rebuilt pieces back on, runs the timed passes (after the
+	// builder closes, after a load), and after the ship (or a cell) is loaded checks once that the scaled
+	// pieces are still scaled.
+	void Runtime::CheckLiveScales()
+	{
+		const auto now = NowMs();
+		if (_liveReenableAt && now >= _liveReenableAt) {
+			_liveReenableAt = 0;
+			using enable_t = void (*)(RE::TESObjectREFR*, bool);
+			const auto enable = game::ById(63386);
+			for (const auto id : _liveReenable) {
+				auto* form = RE::TESForm::LookupByID(id);
+				if (enable && form && rtti::IsA(form, "TESObjectREFR")) {
+					reinterpret_cast<enable_t>(enable)(static_cast<RE::TESObjectREFR*>(form), false);
+				}
+			}
+			_liveReenable.clear();
+		}
+		for (auto& at : _liveScaleAt) {
+			if (at && now >= at) {
+				at = 0;
+				ApplyLiveScales("builder closed");
+			}
+		}
+		if (cosave::Generation() != _liveGeneration) {
+			// a save loaded (or a new game): the ship comes back at its own size
+			_liveScaleAt = { now + 3000, now + 10000, 0 };
+			_liveGeneration = cosave::Generation();
+			_liveScaled.clear();
+			_liveLoadSeenMs.store(0);
+			return;
+		}
+		// the ship (or a cell) was loaded: once loading has gone quiet, one check that the scaled pieces are
+		// still scaled (pieces loaded back in come at their own size)
+		const auto seen = _liveLoadSeenMs.load();
+		if (!seen || _liveReenableAt || now - seen < 1500) {
+			return;
+		}
+		_liveLoadSeenMs.store(0);
+		if (_liveScaled.empty()) {
+			return;
+		}
+		auto*      player = RE::PlayerCharacter::GetSingleton();
+		const auto ship = player ? player->GetHomeShip() : nullptr;
+		if (!ship || !ship->parentCell || !ship->Get3D()) {
+			return;
+		}
+		bool redo = reinterpret_cast<std::uintptr_t>(ship->parentCell) != _liveCell;
+		for (const auto& [id, pct] : _liveScaled) {
+			auto* form = RE::TESForm::LookupByID(id);
+			if (!form || !rtti::IsA(form, "TESObjectREFR") || RefScale100(static_cast<RE::TESObjectREFR*>(form)) != pct) {
+				redo = true;
+				break;
+			}
+		}
+		if (redo) {
+			ApplyLiveScales("ship reloaded");
+		}
 	}
 
 	// When the builder has finished loading the ship, each part is matched against the record. A part that
@@ -5069,6 +5608,7 @@ namespace sac
 			if (rec) {
 				seen.offset = poseKnown ? rec->offset : Vec3{};
 				seen.nodes = rec->nodes;
+				seen.scale = poseKnown ? rec->scale : 1.0f;
 			}
 			if (std::ranges::none_of(_openState, [&](const cosave::ModuleRec& o) { return SameModule(o, seen); })) {
 				_openState.push_back(seen);
@@ -5093,6 +5633,7 @@ namespace sac
 			}
 			nt.pivot = nt.pivot - offset;
 			nt.offset = offset;
+			nt.scale = poseKnown ? rec->scale : 1.0f;
 			// nodes: on the piece with that model at that place in the module
 			for (const auto& n : rec->nodes) {
 				for (const auto& p : nt.pieces) {
@@ -5107,7 +5648,7 @@ namespace sac
 					}
 				}
 			}
-			if (nt.offset.Length() < 1e-4f && nt.nodeTurns.empty()) {
+			if (nt.offset.Length() < 1e-4f && nt.nodeTurns.empty() && !nt.Scaled()) {
 				continue;
 			}
 			nt.captured = true;
@@ -5833,9 +6374,16 @@ namespace sac
 				continue;
 			}
 			auto* ref = reinterpret_cast<RE::TESObjectREFR*>(piece.address);
+			// the part's size: each piece's place moves out from (or in to) the pivot, before the turn
+			const float s = a_t.scale;
+			const Vec3  scaled = a_t.pivot + (piece.position - a_t.pivot) * s;
+			const bool  effect = piece.effect;
+			if (game::IsReferenceVersion()) {
+				SetRefScale100(ref, effect ? piece.scale100 : ScaledPercent(piece.scale100, s));
+			}
 			if (a_mode != ApplyMode::kLocal3D) {
 				const Vec3 angle = AngleFromEngineMatrix(EngineMatrixFromAngle(piece.angle) * a_f.r.Transposed());
-				const Vec3 pos = a_f(piece.position) + a_t.offset;
+				const Vec3 pos = a_f(scaled) + a_t.offset;
 				ref->data.angle = RE::NiPoint3{ angle.x, angle.y, angle.z };
 				ref->data.location = RE::NiPoint3{ pos.x, pos.y, pos.z };
 				if (piece.address == a_t.primary) {
@@ -5856,7 +6404,8 @@ namespace sac
 				// the 3D sits a fixed way off the reference (the builder can keep a part's 3D in a space of
 				// its own): turn the reference's position, and keep the 3D that same way off it
 				const Vec3 off3D = piece.worldTranslate - piece.position;
-				SetWorld(obj.get(), piece.worldRotate * a_f.r.Transposed(), a_f(piece.position) + a_t.offset + off3D);
+				obj->local.scale = piece.localScale * s;  // effects too: their 3D (the reference keeps its own size)
+				SetWorld(obj.get(), piece.worldRotate * a_f.r.Transposed(), a_f(scaled) + a_t.offset + off3D);
 			}
 			piece.applied = true;
 			piece.rotPosition = FromNi(ref->GetPosition());
@@ -5892,7 +6441,7 @@ namespace sac
 		}
 		// 3. forget modules that are back in their original place for good
 		std::erase_if(_registry, [&](const Target& t) {
-			if (!t.panel.angles.IsZero() || t.Baked() || t.offset.Length() > 1e-4f || !t.nodeTurns.empty()) {
+			if (!t.panel.angles.IsZero() || t.Baked() || t.offset.Length() > 1e-4f || !t.nodeTurns.empty() || t.Scaled()) {
 				return false;
 			}
 			const auto f = ChainFor(t.formID, false);
@@ -5908,7 +6457,7 @@ namespace sac
 				// the turn relative to how the builder holds the module
 				const Mat3 rel = ChainFor(t.formID, true).r * t.bakedR.Transposed();
 				const bool turned = rel.MaxAbsDiff(Mat3::Identity()) >= 1e-6f;
-				if (!turned && t.offset.Length() < 1e-4f && t.nodeTurns.empty()) {
+				if (!turned && t.offset.Length() < 1e-4f && t.nodeTurns.empty() && !t.Scaled()) {
 					continue;
 				}
 				// every node of the whole module, in ship space (a piece's own template may hold only a few)
@@ -5962,7 +6511,7 @@ namespace sac
 						const Mat3 orig = EngineMatrixFromAngle(piece.angle);
 						turn.hasPose = true;
 						turn.turnedR = EngineMatrixFromAngle(AngleFromEngineMatrix(orig * chain.r.Transposed()));
-						turn.turnedPos = chain(piece.position) + t.offset;
+						turn.turnedPos = chain(t.pivot + (piece.position - t.pivot) * t.scale) + t.offset;
 						turn.heldR = orig * t.bakedR.Transposed();
 						turn.heldPos = t.bakedR * piece.position + t.bakedT;
 					}
@@ -6275,8 +6824,23 @@ namespace sac
 						}
 					}
 					s.target.radius = obj->worldBound.radius > 0.01f ? obj->worldBound.radius : 2.0f;
+					{
+						// what the rings are drawn from, when the selection or its size changes
+						static std::uint32_t lastForm = 0;
+						static float         lastRadius = 0.0f;
+						if (Settings::Get().diagnostics &&
+							(_target.formID != lastForm || std::fabs(s.target.radius - lastRadius) > lastRadius * 0.2f + 0.5f)) {
+							lastForm = _target.formID;
+							lastRadius = s.target.radius;
+							REX::INFO("Rings for {}: radius {:.2f} about ({:.2f} {:.2f} {:.2f}); 3D local scale {:.3f}, world scale {:.3f}, part scale {:.2f}",
+								_target.label, s.target.radius, obj->worldBound.center.x, obj->worldBound.center.y, obj->worldBound.center.z,
+								obj->local.scale, obj->world.scale, _target.scale);
+						}
+					}
 					s.target.panel = _target.panel;
 					s.target.offset = _target.offset;
+					s.target.scale = _target.scale;
+				s.target.scaleLocked = _target.hasInterior && !Settings::Get().scaleInteriors;
 					if (_target.isNode) {
 						s.target.center = FromNi(obj->worldBound.center);
 						s.target.parentWorld = ParentWorld(obj);
@@ -6289,6 +6853,33 @@ namespace sac
 						if (_target.primary && rtti::IsA(reinterpret_cast<const void*>(_target.primary), "TESObjectREFR")) {
 							if (const auto primary3D = reinterpret_cast<RE::TESObjectREFR*>(_target.primary)->Get3D()) {
 								s.target.center = FromNi(primary3D->worldBound.center);
+							}
+						}
+						// a group: rings round all of it (its middle, and far enough out to take in every part)
+						if (_groupLeader == _target.formID && _groupMembers.size() > 1) {
+							std::vector<std::pair<Vec3, float>> bounds;
+							for (const auto id : _groupMembers) {
+								for (const auto& c : _candidates) {
+									if (c.formID == id && c.primary && rtti::IsA(reinterpret_cast<const void*>(c.primary), "TESObjectREFR")) {
+										if (const auto o = reinterpret_cast<const RE::TESObjectREFR*>(c.primary)->Get3D()) {
+											bounds.emplace_back(FromNi(o->worldBound.center), o->worldBound.radius);
+										}
+										break;
+									}
+								}
+							}
+							if (bounds.size() > 1) {
+								Vec3 mid{};
+								for (const auto& b : bounds) {
+									mid = mid + b.first;
+								}
+								mid = mid * (1.0f / static_cast<float>(bounds.size()));
+								float r = 0.0f;
+								for (const auto& b : bounds) {
+									r = std::max(r, (b.first - mid).Length() + b.second);
+								}
+								s.target.center = mid;
+								s.target.radius = r;
 							}
 						}
 						s.target.parentWorld = Mat3::Identity();
@@ -6397,6 +6988,13 @@ namespace sac
 	{
 		model::Ship ship;
 		ship.builtMs = NowMs();
+		// each node's link, looked up by (piece, node) instead of a pass over every link per node
+		std::unordered_map<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>> linkOf;
+		linkOf.reserve(_rawLinks.size() * 2);
+		for (const auto& l : _rawLinks) {
+			linkOf.try_emplace(std::uint64_t(l.fromPiece) << 32 | l.mine, l.toPiece, l.theirs);
+			linkOf.try_emplace(std::uint64_t(l.toPiece) << 32 | l.theirs, l.fromPiece, l.mine);
+		}
 		ship.fromTable = !_activeNodes.empty();
 		std::uint64_t sig = 1469598103934665603ull;
 		const auto    mix = [&](std::uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
@@ -6461,12 +7059,8 @@ namespace sac
 						node.local = n.position;
 						node.recordRot = n.rotation;
 					}
-					for (const auto& l : _rawLinks) {
-						if (l.fromPiece == formID && l.mine == id) {
-							node.linkPiece = l.toPiece, node.linkNode = l.theirs;
-						} else if (l.toPiece == formID && l.theirs == id) {
-							node.linkPiece = l.fromPiece, node.linkNode = l.mine;
-						}
+					if (const auto link = linkOf.find(std::uint64_t(formID) << 32 | id); link != linkOf.end()) {
+						node.linkPiece = link->second.first, node.linkNode = link->second.second;
 					}
 					mix((std::uint64_t(id) << 1) | std::uint64_t(node.active ? 1 : 0));
 					piece.nodes.push_back(node);
@@ -6477,13 +7071,15 @@ namespace sac
 			model::Derive(part);
 			ship.parts.push_back(std::move(part));
 		}
-		// how far apart each linked pair of nodes is now
-		for (auto& part : ship.parts) {
-			for (auto& piece : part.pieces) {
-				for (auto& n : piece.nodes) {
-					if (n.linkPiece) {
-						if (const auto* other = ship.NodeOf(n.linkPiece, n.linkNode)) {
-							n.linkGap = (other->world - n.world).Length();
+		// how far apart each linked pair of nodes is now (only the diagnostics' model check uses it)
+		if (Settings::Get().diagnostics) {
+			for (auto& part : ship.parts) {
+				for (auto& piece : part.pieces) {
+					for (auto& n : piece.nodes) {
+						if (n.linkPiece) {
+							if (const auto* other = ship.NodeOf(n.linkPiece, n.linkNode)) {
+								n.linkGap = (other->world - n.world).Length();
+							}
 						}
 					}
 				}
@@ -6842,7 +7438,19 @@ namespace sac
 	// becomes our selection. (The list is empty after a click without a drag, so clicks are still handled by
 	void Runtime::FollowBuilderSelection()
 	{
-		const auto sel = snap::SelectedEntries();
+		// several parts selected (Ctrl-click): the builder's selection list; otherwise the parts it carries
+		auto sel = snap::SelectionList();
+		if (!sel || sel->size() < 2) {
+			if (sel && sel->size() < 2 && _groupSize > 1) {
+				// the multi-selection ended
+				_groupLeader = 0;
+				_groupTops.clear();
+				_groupMembers.clear();
+				_groupSize = 0;
+				_builderSelection.clear();
+			}
+			sel = snap::SelectedEntries();
+		}
 		if (!sel || _candidates.empty() || _model.parts.empty()) {
 			return;
 		}
@@ -6850,25 +7458,130 @@ namespace sac
 			_builderSelectionKnown = true;
 			REX::INFO("Following the builder's own selection");
 		}
-		if (*sel == _builderSelection) {
+		// (a group dropped by a click on one of its parts is taken up again while the builder still has it)
+		if (*sel == _builderSelection && (sel->size() < 2 || _groupLeader != 0)) {
 			return;
 		}
 		_builderSelection = *sel;
 		if (sel->empty()) {
 			return;  // the list only holds parts being moved: a click without a drag leaves it empty
 		}
-		// several picked up together (a double-click group): the first is the one turned
+		// the parts selected, by module root form ID
+		std::vector<std::uint32_t> members;
 		for (const int index : *sel) {
 			for (const auto& part : _model.parts) {
-				if (part.tableIndex != index) {
-					continue;
+				if (part.tableIndex == index && part.rootFormID &&
+					std::ranges::any_of(_candidates, [&](const Candidate& c) { return c.formID == part.rootFormID && !c.isNode; })) {
+					members.push_back(part.rootFormID);
 				}
-				for (const auto& c : _candidates) {
-					if (c.formID == part.rootFormID && !c.isNode) {
-						SelectModule(c.address, sel->size() > 1 ? std::format("builder selection, 1 of {}", sel->size()) : "builder selection");
-						return;
+			}
+		}
+		if (members.empty()) {
+			if (Settings::Get().diagnostics) {
+				REX::INFO("Builder selection {} not matched to a module yet", [&] { std::string l; for (const int i : *sel) { l += std::format(" {}", i); } return l; }());
+			}
+			return;
+		}
+		// Several picked up together (a double-click group): they turn as one piece. The part turned is the
+		// group's top -- the one joined to the rest of the ship (its parent in the snap tree is outside the
+		// group) -- so the group turns about that joint, and everything else in it (and anything attached
+		// further out) follows. Several tops (the group touches the ship in several places): the one
+		// nearest the root of the tree; the others follow it.
+		std::uint32_t leader = members.front();
+		std::ranges::sort(members);
+		members.erase(std::unique(members.begin(), members.end()), members.end());
+		if (members.size() > 1) {
+			const auto inGroup = [&](std::uint32_t a_id) { return std::ranges::find(members, a_id) != members.end(); };
+			const auto depth = [&](std::uint32_t a_id) {
+				int d = 0;
+				for (auto g = _graph.find(a_id); g != _graph.end() && g->second.parent && d < 256; g = _graph.find(g->second.parent)) {
+					++d;
+				}
+				return d;
+			};
+			std::vector<std::uint32_t> tops;
+			for (const auto id : members) {
+				const auto g = _graph.find(id);
+				if (g == _graph.end() || !g->second.parent || !inGroup(g->second.parent)) {
+					tops.push_back(id);
+				}
+			}
+			if (!tops.empty()) {
+				leader = *std::ranges::min_element(tops, {}, depth);
+			}
+			// every other part of the group follows the leader (with whatever hangs off them)
+			std::vector<std::uint32_t> others;
+			for (const auto id : members) {
+				if (id != leader) {
+					others.push_back(id);
+				}
+			}
+			for (const auto& c : _candidates) {
+				if (c.formID == leader && !c.isNode) {
+					SelectModule(c.address, std::format("group of {}, turned about its middle", members.size()));
+					break;
+				}
+			}
+			_groupLeader = leader;
+			_groupMembers = members;
+			_groupSize = members.size();
+			// parts of the group already in the registry (turned, shifted, scaled) are made to follow the
+			// leader now; the rest are taken in when the group is first turned
+			if (_target.formID == leader && _target.panel.angles.IsZero()) {
+				if (auto* reg = RegistryFind(leader)) {
+					if (!reg->uid) {
+						reg->uid = _nextUid++;
+					}
+					_target.uid = reg->uid;
+				} else if (!_target.uid) {
+					_target.uid = _nextUid++;
+				}
+				const auto key = ModuleKey(leader);
+				for (const auto id : others) {
+					auto* t = RegistryFind(id);
+					if (t && !key.empty() && t->followUid != _target.uid && (t->followKey.empty() || std::ranges::find(members, [&] {
+							const Target* l = Leader(*t);
+							return l ? l->formID : 0u;
+						}()) == members.end())) {
+						t->followKey = key;
+						t->followUid = _target.uid;
 					}
 				}
+			}
+			_groupTops = std::move(others);
+			// the group turns about its middle: the middle of its parts' models
+			if (_target.formID == leader && _target.panel.angles.IsZero()) {
+				Vec3        sum{};
+				std::size_t n = 0;
+				for (const auto id : members) {
+					for (const auto& c : _candidates) {
+						if (c.formID != id || !c.primary || !rtti::IsA(reinterpret_cast<const void*>(c.primary), "TESObjectREFR")) {
+							continue;
+						}
+						if (const auto obj = reinterpret_cast<const RE::TESObjectREFR*>(c.primary)->Get3D()) {
+							sum = sum + FromNi(obj->worldBound.center);
+							++n;
+						}
+						break;
+					}
+				}
+				if (n) {
+					const Vec3 middle = sum * (1.0f / static_cast<float>(n));
+					_target.hingeKnown = true;
+					_target.hingeRel = middle - _target.pivot;
+					if (auto* reg = RegistryFind(leader)) {
+						reg->hingeKnown = true;
+						reg->hingeRel = middle - reg->pivot;
+					}
+					REX::INFO("Group of {} selected: turns about its middle ({:.2f} {:.2f} {:.2f})", members.size(), middle.x, middle.y, middle.z);
+				}
+			}
+			return;
+		}
+		for (const auto& c : _candidates) {
+			if (c.formID == leader && !c.isNode) {
+				SelectModule(c.address, "builder selection");
+				return;
 			}
 		}
 		if (Settings::Get().diagnostics) {

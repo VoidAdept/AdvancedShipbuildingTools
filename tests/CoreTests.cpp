@@ -349,10 +349,31 @@ static void TestPanel()
 				const ControlsLayout cl = LayoutControls({ 0.8f, 0.2f }, disp, ui, false, dock, true, true);
 				CHECK_NEAR(cl.node.frame.x, cl.axis.frame.x, 0.01f);
 				CHECK_NEAR(cl.position.frame.x, cl.axis.frame.x, 0.01f);
+				CHECK_NEAR(cl.size.frame.x, cl.axis.frame.x, 0.01f);
+				CHECK(cl.size.frame.y >= cl.position.frame.y + cl.position.frame.h);
+				CHECK(cl.node.frame.y >= cl.size.frame.y + cl.size.frame.h);
 				CHECK(cl.node.frame.y + cl.node.frame.h <= disp.y + 0.01f);
 				CHECK(cl.node.anyNode.w > 0.0f && cl.node.anyNode.y + cl.node.anyNode.h <= cl.node.frame.y + cl.node.frame.h + 0.01f);
 			}
 		}
+	}
+
+	// the scale window: steps on the grid, within the limits; the hits
+	CHECK_NEAR(StepScale(1.0f, 0.05f, 1), 1.05f, 1e-4f);
+	CHECK_NEAR(StepScale(1.03f, 0.05f, 1), 1.1f, 1e-4f);
+	CHECK_NEAR(StepScale(0.26f, 0.05f, -1), kMinPartScale, 1e-4f);
+	CHECK_NEAR(StepScale(3.9f, 0.25f, 1), kMaxPartScale, 1e-4f);
+	CHECK_NEAR(NextScaleStep(0.01f), 0.05f, 1e-6f);
+	CHECK_NEAR(NextScaleStep(0.05f), 0.25f, 1e-6f);
+	CHECK_NEAR(NextScaleStep(0.25f), 0.01f, 1e-6f);
+	{
+		const ControlsLayout cl = LayoutControls({ 0.8f, 0.2f }, { 1920.0f, 1080.0f }, 1.0f, false);
+		CHECK(HitScale(cl.size, cl.size.dec.Center()) == ScaleAction::kDec);
+		CHECK(HitScale(cl.size, cl.size.inc.Center()) == ScaleAction::kInc);
+		CHECK(HitScale(cl.size, cl.size.reset.Center()) == ScaleAction::kReset);
+		CHECK(HitScale(cl.size, cl.size.step.Center()) == ScaleAction::kStep);
+		CHECK(HitScale(cl.size, cl.size.value.Center()) == ScaleAction::kBackground);
+		CHECK(HitScale(cl.size, { 1.0f, 1.0f }) == ScaleAction::kNone);
 	}
 
 	// axis locks: the padlock sits at the end of each row, inside the window, and is hit before the arrows
@@ -603,6 +624,25 @@ static void TestReapplyTurn()
 	const geom::Pose turned2{ turn * held2.r, held2.t };
 	live = geom::ReapplyTurn(turned2, held2, held2);
 	CHECK(live.r.MaxAbsDiff(turned2.r) < 1e-5f);
+	// the builder turns the whole selection 90 degrees about its middle (a group being joined to
+	// another): the turned part turns and moves with the group, keeping its own turn within it
+	{
+		const Mat3       yaw = Mat3::RotZ(90 * kDegToRad);
+		const Vec3       middle{ 10, -4, 2 };
+		const geom::Pose nowHeld{ yaw * held.r, middle + yaw * (held.t - middle) };
+		const geom::Pose expect{ yaw * turned.r, middle + yaw * (turned.t - middle) };
+		live = geom::ReapplyTurn(turned, held, nowHeld);
+		CHECK(live.r.MaxAbsDiff(expect.r) < 1e-5f);
+		CHECK(Near(live.t, expect.t));
+		CHECK(Near(live(node), expect(node)));
+		// and 5 degrees (an off-angle group)
+		const Mat3       yaw5 = Mat3::RotZ(5 * kDegToRad);
+		const geom::Pose nowHeld5{ yaw5 * held.r, middle + yaw5 * (held.t - middle) + Vec3{ 1, 2, 0 } };
+		const geom::Pose expect5{ yaw5 * turned.r, middle + yaw5 * (turned.t - middle) + Vec3{ 1, 2, 0 } };
+		live = geom::ReapplyTurn(turned, held, nowHeld5);
+		CHECK(live.r.MaxAbsDiff(expect5.r) < 1e-5f);
+		CHECK(Near(live(node), expect5(node)));
+	}
 }
 
 int main()

@@ -17,9 +17,13 @@ An SFSE plugin for Starfield that adds the tools the ship builder is missing:
 - **Axis locks.** A padlock on each turn and shift axis keeps that value fixed while you change the others.
 - **Undo and redo that know about turns.** The builder's own undo and redo bring back each part's turn,
   shift and turned nodes as they were at that step.
+- **Part scale.** Scale a part from 0.25x to 4x; on the finished ship it is rebuilt at that size, so
+  its collision matches. Parts with an interior are left alone unless allowed in the settings.
+- **Turn a selection as one piece.** Ctrl-click several parts and turn them together about their
+  middle, staying connected.
 
-Turns survive Save & Exit, because the game saves them itself. Shifts and node rotations are kept in
-a small file next to each save.
+Turns survive Save & Exit, because the game saves them itself. Shifts, node rotations and scales are
+kept in a small file next to each save.
 
 Made and tested on **Starfield 1.16.244** (Steam). Game addresses are resolved through the Address
 Library, and every patch site is checked before it is written. On another game version, anything that

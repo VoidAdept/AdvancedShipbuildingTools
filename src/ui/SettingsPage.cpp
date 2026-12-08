@@ -238,6 +238,14 @@ namespace sac::ui
 			ImGuiMCP::TextUnformatted("  Not available: the snap patch is off (see Feature status below).");
 		}
 
+		ImGuiMCP::SeparatorText("Dangerous");
+		ImGuiMCP::Checkbox("Allow scaling parts with an interior (habs, cockpits, bays, dockers)", &s.scaleInteriors);
+		if (ImGuiMCP::IsItemHovered()) {
+			ImGuiMCP::SetTooltip("Off by default. A part's interior (the rooms you walk through) is not scaled with its outside: "
+								 "doors, ladders and walkways stop lining up, and you may be able to walk out through the hull or "
+								 "get stuck. Use at your own risk, on a test save first.");
+		}
+
 		ImGuiMCP::SeparatorText("Snapping onto turned parts");
 		ImGuiMCP::SliderFloat("Snap distance (1 = the game's)", &s.snapDistanceScale, 0.25f, 4.0f, "%.2f x");
 		ImGuiMCP::SliderFloat("Facing tolerance for turned nodes", &s.snapAngleTolerance, 5.0f, 60.0f, "%.1f\xC2\xB0");

@@ -110,8 +110,12 @@ namespace sac::geom
 	// it. turned / held: the placement the mod wrote and the one the builder held it in when it did;
 	// now: what the builder has written since (the held rotation, moved by a drag). Rotations are engine
 	// matrices: the mod's turn acts on them from the right.
+	// The builder's move since a_held (a drag, and a turn of the whole selection about its middle when
+	// it rotates a group): applied to the turned placement as a whole, so a turned part keeps its turn
+	// and its place relative to the rest of the moved group. (Poses in the drawn convention.)
 	[[nodiscard]] inline Pose ReapplyTurn(const Pose& a_turned, const Pose& a_held, const Pose& a_now) noexcept
 	{
-		return { a_now.r * a_held.r.Transposed() * a_turned.r, a_turned.t + (a_now.t - a_held.t) };
+		const Mat3 w = a_now.r * a_held.r.Transposed();
+		return { w * a_turned.r, a_now.t + w * (a_turned.t - a_held.t) };
 	}
 }

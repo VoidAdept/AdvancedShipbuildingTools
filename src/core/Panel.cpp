@@ -39,6 +39,7 @@ namespace sac
 
 		float AxisHeight(const Metrics& m) { return m.pad + m.title2 + m.gap * 2.0f + (m.rowH + m.gap) * 7.0f - m.gap + m.pad; }
 		float PositionHeight(const Metrics& m) { return m.pad + m.title1 + m.gap * 2.0f + (m.rowH + m.gap) * 4.0f - m.gap + m.pad; }
+		float ScaleHeight(const Metrics& m) { return m.pad + m.title1 + m.gap * 2.0f + (m.rowH + m.gap) * 2.0f - m.gap + m.pad; }
 		float ExperimentalHeight(const Metrics& m) { return m.pad + m.title2 + m.gap * 2.0f + (m.rowH + m.gap) * 3.0f - m.gap + m.pad; }
 		// node rows, then three sections (a divider and heading each): the parts list, the R / F step,
 		// the attachment rules
@@ -118,6 +119,22 @@ namespace sac
 			l.reset = { x + m.pad, rowY, third, m.rowH };
 			l.step = { x + m.pad + third + m.gap, rowY, third, m.rowH };
 			l.arrows = { x + m.pad + (third + m.gap) * 2.0f, rowY, third, m.rowH };
+			return l;
+		}
+
+		// The scale window (one value row, then Reset and Step) at (x, y).
+		ScaleLayout ScaleAt(const Metrics& m, float x, float y)
+		{
+			ScaleLayout l;
+			l.scale = m.s;
+			l.frame = { x, y, m.width, ScaleHeight(m) };
+			l.title = { x + m.pad, y + m.pad, m.innerW, m.title1 };
+			std::array<Rect, 1> label, dec, value, inc;
+			const float rowY = AxisRows(m, x, l.title.y + m.title1 + m.gap * 2.0f, label, dec, value, inc, m.labelW);
+			l.label = label[0], l.dec = dec[0], l.value = value[0], l.inc = inc[0];
+			const float half = (m.innerW - m.gap) / 2.0f;
+			l.reset = { x + m.pad, rowY, half, m.rowH };
+			l.step = { x + m.pad + half + m.gap, rowY, half, m.rowH };
 			return l;
 		}
 
@@ -206,7 +223,7 @@ namespace sac
 		// scale, so one ratio does it. Only below the smallest scale does a second column open.
 		const Metrics m = [&] {
 			const Metrics full = MetricsFor(a_display, a_uiScale);
-			float         total = AxisHeight(full) + full.spacing + PositionHeight(full);
+			float         total = AxisHeight(full) + full.spacing + PositionHeight(full) + full.spacing + ScaleHeight(full);
 			if (a_showNodes) {
 				total += full.spacing + NodeHeight(full, a_nodeRotation);
 			}
@@ -222,10 +239,12 @@ namespace sac
 		{
 			kAxis,
 			kPosition,
+			kScale,
 			kNode,
 			kExperimental
 		};
-		std::vector<std::pair<Kind, float>> windows{ { Kind::kAxis, AxisHeight(m) }, { Kind::kPosition, PositionHeight(m) } };
+		std::vector<std::pair<Kind, float>> windows{ { Kind::kAxis, AxisHeight(m) }, { Kind::kPosition, PositionHeight(m) },
+			{ Kind::kScale, ScaleHeight(m) } };
 		if (a_showNodes) {
 			windows.emplace_back(Kind::kNode, NodeHeight(m, a_nodeRotation));
 		}
@@ -263,6 +282,9 @@ namespace sac
 			case Kind::kPosition:
 				c.position = PositionAt(m, a_x, a_y);
 				break;
+			case Kind::kScale:
+				c.size = ScaleAt(m, a_x, a_y);
+				break;
 			case Kind::kNode:
 				c.node = NodeAt(m, a_x, a_y, a_nodeRotation);
 				break;
@@ -280,6 +302,39 @@ namespace sac
 			cy += windows[i].second + m.spacing;
 		}
 		return c;
+	}
+
+	// What a click at a_cursor in the scale window does.
+	ScaleAction HitScale(const ScaleLayout& a_layout, Vec2 a_cursor) noexcept
+	{
+		if (!a_layout.frame.Contains(a_cursor)) {
+			return ScaleAction::kNone;
+		}
+		if (a_layout.dec.Contains(a_cursor)) {
+			return ScaleAction::kDec;
+		}
+		if (a_layout.inc.Contains(a_cursor)) {
+			return ScaleAction::kInc;
+		}
+		if (a_layout.reset.Contains(a_cursor)) {
+			return ScaleAction::kReset;
+		}
+		if (a_layout.step.Contains(a_cursor)) {
+			return ScaleAction::kStep;
+		}
+		return ScaleAction::kBackground;
+	}
+
+	float NextScaleStep(float a_step) noexcept
+	{
+		return a_step < 0.03f ? 0.05f : a_step < 0.1f ? 0.25f : 0.01f;
+	}
+
+	float StepScale(float a_value, float a_step, int a_steps) noexcept
+	{
+		const float step = a_step > 0.0f ? a_step : 0.05f;
+		const float v = std::round((a_value + step * static_cast<float>(a_steps)) / step) * step;
+		return std::clamp(std::round(v * 100.0f) / 100.0f, kMinPartScale, kMaxPartScale);
 	}
 
 	// What a click at a_cursor in the experimental window does.

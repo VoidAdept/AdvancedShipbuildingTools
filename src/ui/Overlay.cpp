@@ -80,6 +80,10 @@ namespace sac::ui
 			Vec3       sentOffset;    // last shift we sent
 			bool       sentOffsetValid{ false };
 			std::uint32_t sentOffsetForm{ 0 };
+			float      sentScale{ 1.0f };  // last scale we sent
+			bool       sentScaleValid{ false };
+			std::uint32_t sentScaleForm{ 0 };
+			float      scaleStep{ 0.05f };
 			std::array<bool, 256> keyWasDown{};
 			HWND       window{ nullptr };
 			// right-click list of the modules under the cursor
@@ -101,6 +105,7 @@ namespace sac::ui
 			bool       clipValid{ false };
 			PanelState clipPanel;
 			Vec3       clipOffset;
+			float      clipScale{ 1.0f };
 			std::string clipLabel;
 			std::string flash;  // a short word on the panel after copy / paste
 			std::uint64_t flashUntil{ 0 };
@@ -676,6 +681,48 @@ namespace sac::ui
 			DrawToggle(a_dl, a_l.arrows, "Arrows", a_s.arrows, a_hover == AdvancedAction::kToggleArrows, s);
 		}
 
+		// The scale window: the selected part's size, and the step the arrows take.
+		void DrawScale(ImDrawList* a_dl, const ScaleLayout& a_l, float a_value, float a_step, ScaleAction a_hover, bool a_locked)
+		{
+			const float s = a_l.scale;
+			// a part with an interior while scaling those is off: the whole window greyed, and it does nothing
+			DrawWindow(a_dl, a_l.frame, a_l.title, a_locked ? "" : "SCALE", {}, s, a_l.title.w);
+			if (a_locked) {
+				const Rect head{ a_l.title.x, a_l.title.y, a_l.title.w, 17.0f * s };
+				TextFit(a_dl, g_fonts.bold, head, kTextDim, "MODULE INCOMPATIBLE FOR SCALING", 15.0f * s, 0.6f * s, 0.0f);
+			}
+			DrawRow(a_dl, a_l.label, a_l.dec, a_l.value, a_l.inc, a_locked ? kRule : kAmber, "S", std::format("{:.2f}x", a_value),
+				!a_locked && a_hover == ScaleAction::kDec, !a_locked && a_hover == ScaleAction::kInc, false, s, a_locked);
+			if (a_locked) {
+				for (const Rect* r : { &a_l.reset, &a_l.step }) {
+					DL::AddRectFilled(a_dl, V(r->Min()), V(r->Max()), kControlBg, 0.0f, 0);
+					Outline(a_dl, *r, kRule);
+					const auto label = Upper(r == &a_l.reset ? "Reset" : std::format("Step {:.2f}", a_step));
+					TextFit(a_dl, g_fonts.bold, *r, kRule, label.c_str(), 13.0f * s, 1.0f * s, 5.0f * s);
+				}
+				// and a veil over the whole window
+				DL::AddRectFilled(a_dl, V(a_l.frame.Min()), V(a_l.frame.Max()), IM_COL32(18, 22, 27, 140), 0.0f, 0);
+				return;
+			}
+			DrawButton(a_dl, a_l.reset, "Reset", a_hover == ScaleAction::kReset, s);
+			DrawButton(a_dl, a_l.step, std::format("Step {:.2f}", a_step).c_str(), a_hover == ScaleAction::kStep, s);
+		}
+
+		// Sends a new scale for the selected part to the game thread.
+		void SendScale(const TargetView& a_target, float a_scale)
+		{
+			if (g_state.sentScaleValid && g_state.sentScaleForm == a_target.formID && std::fabs(g_state.sentScale - a_scale) < 1e-4f) {
+				return;
+			}
+			g_state.sentScale = a_scale;
+			g_state.sentScaleValid = true;
+			g_state.sentScaleForm = a_target.formID;
+			Command cmd;
+			cmd.type = CommandType::kSetScale;
+			cmd.value = a_scale;
+			Runtime::Get().Enqueue(cmd);
+		}
+
 		// Colours for the right-click list's rows and the parts they tint: distinct, bright enough to see
 		// on the hull.
 		ImU32 PickColour(std::size_t a_i)
@@ -1230,6 +1277,7 @@ namespace sac::ui
 				ControlsLayout controls{};
 				PanelAction    hover = PanelAction::kNone;
 				AdvancedAction posHover = AdvancedAction::kNone;
+				ScaleAction    scaleHover = ScaleAction::kNone;
 				NodeAction     nodeHover = NodeAction::kNone;
 				if (windows) {
 					// the experimental window holds the node controls (the snap sensitivity window is retired)
@@ -1238,6 +1286,7 @@ namespace sac::ui
 					if (cursor) {
 						hover = HitPanel(controls.axis, *cursor);
 						posHover = HitPosition(controls.position, *cursor);
+						scaleHover = HitScale(controls.size, *cursor);
 						// a locked row's arrows and value box do nothing
 						const auto turnLocked = [&](PanelAction a, PanelAction d, PanelAction i, PanelAction e, int k) {
 							return (a == d || a == i || a == e) && locks.turn[static_cast<std::size_t>(k)];
@@ -1281,6 +1330,15 @@ namespace sac::ui
 				adv.offset = g_state.sentOffsetValid && g_state.sentOffsetForm == t.formID ? g_state.sentOffset : t.offset;
 				adv.step = settings.shiftStep;
 				adv.arrows = settings.showShiftArrows && showControls;
+				// the part's scale (as sent, until the game has it)
+				float scale = t.scale;
+				if (g_state.sentScaleValid && g_state.sentScaleForm == t.formID) {
+					if (std::fabs(t.scale - g_state.sentScale) < 1e-4f) {
+						g_state.sentScaleValid = false;
+					} else {
+						scale = g_state.sentScale;
+					}
+				}
 
 				// Shift arrows on the part
 				ArrowGeometry arrows;
@@ -1300,7 +1358,7 @@ namespace sac::ui
 				}
 
 				wantMouse = g_state.drag.Active() || g_state.arrowDrag.Active() || hit.axis >= 0 || arrowHit >= 0 || hover != PanelAction::kNone ||
-				            advHover != AdvancedAction::kNone || nodeHover != NodeAction::kNone;
+				            advHover != AdvancedAction::kNone || nodeHover != NodeAction::kNone || scaleHover != ScaleAction::kNone;
 
 				// Typing in a value box: what was typed since last frame; Enter puts it on the part, Esc (or
 				// another part) drops it.
@@ -1365,6 +1423,7 @@ namespace sac::ui
 						g_state.clipValid = true;
 						g_state.clipPanel = state;
 						g_state.clipOffset = adv.offset;
+						g_state.clipScale = scale;
 						g_state.clipLabel = t.label;
 						Flash("Copied");
 					} else if (hover == PanelAction::kPaste) {
@@ -1379,6 +1438,8 @@ namespace sac::ui
 							state = next;
 							adv.offset = g_state.clipOffset;
 							SendOffset(t, adv.offset);
+							scale = g_state.clipScale;
+							SendScale(t, scale);
 							Flash("Pasted");
 						}
 					} else if (hover == PanelAction::kToggleExperimental) {
@@ -1477,6 +1538,23 @@ namespace sac::ui
 							nodeAngles = t.nodes[static_cast<std::size_t>(g_state.nodeIndex)].angles;
 							g_state.sentNodeValid = false;
 						}
+					} else if (scaleHover != ScaleAction::kNone && scaleHover != ScaleAction::kBackground && !t.scaleLocked) {
+						switch (scaleHover) {
+						case ScaleAction::kDec:
+						case ScaleAction::kInc:
+							scale = StepScale(scale, g_state.scaleStep, scaleHover == ScaleAction::kInc ? 1 : -1);
+							SendScale(t, scale);
+							break;
+						case ScaleAction::kReset:
+							scale = 1.0f;
+							SendScale(t, scale);
+							break;
+						case ScaleAction::kStep:
+							g_state.scaleStep = NextScaleStep(g_state.scaleStep);
+							break;
+						default:
+							break;
+						}
 					} else if (hover == PanelAction::kTogglePivotMarker) {
 						auto& w = Settings::Get();
 						w.showPivotMarker = !w.showPivotMarker;
@@ -1554,6 +1632,7 @@ namespace sac::ui
 				if (windows) {
 					DrawPanel(dl, controls.axis, state, t.label, hover, dragAxis, t.pivotNodeName, t.pivotNodeCount, t.formID);
 					DrawPosition(dl, controls.position, adv, posHover, shiftAxis);
+					DrawScale(dl, controls.size, scale, g_state.scaleStep, scaleHover, t.scaleLocked);
 					if (controls.showNodes) {
 						DrawNodeWindow(dl, controls.node, t, g_state.nodeIndex, nodeAngles, nodeHover, snap.floorStepGame);
 					}

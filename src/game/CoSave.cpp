@@ -217,6 +217,7 @@ namespace sac::cosave
 		// One part as one text line:
 		//   m <hasPart> <part ID> <base hex> <pos x y z> <angle x y z (radians)> <shift x y z> <node count>
 		//     then per node: <piece base hex> <piece position in the part x y z> <node ID> <angles x y z (deg)>
+		//     then, for a scaled part: s <scale>  (older files have none: scale 1)
 		void WriteModule(std::ostream& a_out, const ModuleRec& m)
 		{
 			std::string line = std::format("m {} {} {:08X} {} {} {} {} {} {} {} {} {} {}", m.hasPart ? 1 : 0, m.part, m.base, m.pos.x, m.pos.y, m.pos.z,
@@ -224,6 +225,9 @@ namespace sac::cosave
 			for (const auto& n : m.nodes) {
 				line += std::format(" {:08X} {} {} {} {} {} {} {}", n.pieceBase, n.pieceLocal.x, n.pieceLocal.y, n.pieceLocal.z, n.node, n.angles.x,
 					n.angles.y, n.angles.z);
+			}
+			if (std::fabs(m.scale - 1.0f) > 1e-4f) {
+				line += std::format(" s {}", m.scale);
 			}
 			a_out << line << '\n';
 		}
@@ -248,6 +252,13 @@ namespace sac::cosave
 				}
 				n.pieceBase = Hex(pieceBase);
 				m.nodes.push_back(n);
+			}
+			std::string tag;
+			if (a_in >> tag && tag == "s") {
+				float scale = 1.0f;
+				if (a_in >> scale && scale > 0.05f && scale < 20.0f) {
+					m.scale = scale;
+				}
 			}
 			return true;
 		}
@@ -559,7 +570,9 @@ namespace sac::cosave
 						g_lastWrite.clear();
 						g_writePending = false;
 						g_saveStamp = GameDays();
-					} else if (a_event.status == St::kSaveCompleted) {
+					} else if (a_event.status == St::kSaveCompleted || a_event.status == St::kLoadSucceeded) {
+						// 1.16.244 reports a finished save as status 1 (the value CommonLibSF names for loads),
+						// not 4: either means the file is written
 						FinishSave(std::format("op {}", op), a_event.opType == RE::SaveLoadEvent::OpType::kExitSaveToDesktop);
 					}
 				} else if (IsLoad(a_event.opType)) {

@@ -83,6 +83,10 @@ namespace sac::snap
 	// moves, [builder+0x20]). Empty optional if the builder object is not known yet.
 	[[nodiscard]] std::optional<std::vector<int>> SelectedEntries();
 
+	// The parts the builder has selected (click, Ctrl-click adds): part-table entries ([builder+0x120], a
+	// list of ints, found by measurement on 1.16.244). Empty optional if the builder object is not known.
+	[[nodiscard]] std::optional<std::vector<int>> SelectionList();
+
 	// The direction a node faces on its part, in the part's frame: the part axis (+-X, +-Y, +-Z) along
 	// which it sits furthest from the middle of the part's nodes; zero for a node in the middle.
 	[[nodiscard]] Vec3 NodeAxis(Vec3 a_fromMiddle) noexcept;
@@ -128,6 +132,10 @@ namespace sac::snap
 	// the snap distance decides. Needs the pair-search patch (AnyNodeTypeAvailable).
 	void SetAnyNodeType(bool a_on) noexcept;
 	[[nodiscard]] bool AnyNodeTypeAvailable() noexcept;
+
+	// Counts the builder's snap searches and snap moves (a part being placed or moved). Unchanged between
+	// two reads: no part was placed or moved in between.
+	[[nodiscard]] std::uint64_t Activity() noexcept;
 	// Whether the ship builder is open: "any node type" reaches the game's other node type checks (the
 	// add-part menu's list of parts that fit a node) only while it is.
 	void SetBuilderOpen(bool a_open) noexcept;

@@ -82,6 +82,10 @@ namespace sac
 		bool diagnostics{ false };       // detailed logging, memory search, saved-blueprint checks
 		bool nativeSnap{ true };        // experimental: patch the builder so parts snap onto turned nodes directly
 		bool anyNodeType{ false };      // experimental: any attachment node connects to any other; only distance is checked
+		// [Dangerous] scaling parts that have an interior (habs, cockpits, bays, dockers): their interior
+		// cells are not scaled with them, so doors and walkways inside stop lining up. Off by default.
+		bool        scaleInteriors{ false };
+		std::string interiorHints{ "Hab,Cockpit,Bay,Docker" };  // parts with an interior: names containing these
 		// [Snap] how far apart two nodes may be to snap (1 = the builder's own distance), and how far (degrees)
 		// a turned node's facing may be from the way one of the part's nodes faced before the turn to take its
 		// type. Wider helps with parts turned by odd angles and modded parts with angled nodes.
