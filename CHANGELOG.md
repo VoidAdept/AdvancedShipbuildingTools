@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+Fixes:
+- Part scales were not applied to the ship after leaving the builder when the save held more than one
+  ship. Each ship's record is now matched against the ship on its own.
+
 ## 0.2.0
 
 New:

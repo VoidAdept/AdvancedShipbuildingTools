@@ -5309,18 +5309,17 @@ namespace sac
 		if (!game::IsReferenceVersion()) {
 			return;
 		}
-		// the scaled parts, as the co-save store has them (the ship as the builder left it)
-		std::vector<cosave::ModuleRec> scaled, all;
-		for (const auto& ship : cosave::Ships()) {
+		// the scaled parts, as the co-save store has them (each ship as the builder left it); which record is
+		// this ship's is settled below, against the blueprint
+		const auto ships = cosave::Ships();
+		bool       anyScaled = false;
+		for (const auto& ship : ships) {
 			for (const auto& m : ship.cur.modules) {
-				all.push_back(m);
-				if (std::fabs(m.scale - 1.0f) > 1e-4f) {
-					scaled.push_back(m);
-				}
+				anyScaled = anyScaled || std::fabs(m.scale - 1.0f) > 1e-4f;
 			}
 		}
 		_liveGeneration = cosave::Generation();
-		if (scaled.empty()) {
+		if (!anyScaled) {
 			_liveScaled.clear();
 			return;
 		}
@@ -5353,32 +5352,51 @@ namespace sac
 			}
 		}
 		// builder frame -> blueprint frame: the offset the parts' main models agree on (to 1 cm), from the
-		// models found once in the record and once in the blueprint (Part IDs are not trusted: the game
-		// renumbers parts when a ship with parts removed is saved)
-		std::map<std::tuple<int, int, int>, int> votes;
-		for (const auto& m : all) {
-			if (std::ranges::count_if(all, [&](const cosave::ModuleRec& o) { return o.base == m.base; }) != 1) {
-				continue;
-			}
-			const BP* only = nullptr;
-			int       n = 0;
-			for (const auto& b : bp) {
-				if (b.base == m.base) {
-					only = &b;
-					++n;
+		// models found once in a ship's record and once in the blueprint (Part IDs are not trusted: the game
+		// renumbers parts when a ship with parts removed is saved). Each ship record is tried (a save can
+		// hold several ships); the one most parts agree with is this ship's.
+		std::vector<cosave::ModuleRec> scaled;
+		Vec3                           delta{};
+		int                            bestVotes = 0;
+		for (const auto& rec : ships) {
+			const auto& all = rec.cur.modules;
+			std::map<std::tuple<int, int, int>, int> votes;
+			for (const auto& m : all) {
+				if (std::ranges::count_if(all, [&](const cosave::ModuleRec& o) { return o.base == m.base; }) != 1) {
+					continue;
+				}
+				const BP* only = nullptr;
+				int       n = 0;
+				for (const auto& b : bp) {
+					if (b.base == m.base) {
+						only = &b;
+						++n;
+					}
+				}
+				if (n == 1) {
+					const Vec3 d = only->pos - m.pos;
+					++votes[{ static_cast<int>(std::lround(d.x * 100)), static_cast<int>(std::lround(d.y * 100)), static_cast<int>(std::lround(d.z * 100)) }];
 				}
 			}
-			if (n == 1) {
-				const Vec3 d = only->pos - m.pos;
-				++votes[{ static_cast<int>(std::lround(d.x * 100)), static_cast<int>(std::lround(d.y * 100)), static_cast<int>(std::lround(d.z * 100)) }];
+			if (votes.empty()) {
+				continue;
+			}
+			const auto best = std::ranges::max_element(votes, {}, [](const auto& v) { return v.second; });
+			if (best->second > bestVotes) {
+				bestVotes = best->second;
+				delta = { std::get<0>(best->first) / 100.0f, std::get<1>(best->first) / 100.0f, std::get<2>(best->first) / 100.0f };
+				scaled.clear();
+				for (const auto& m : all) {
+					if (std::fabs(m.scale - 1.0f) > 1e-4f) {
+						scaled.push_back(m);
+					}
+				}
 			}
 		}
-		if (votes.empty()) {
-			REX::INFO("Part scale ({}): the blueprint and the recorded parts do not line up; scale not applied", a_why);
+		if (bestVotes < 3) {
+			REX::INFO("Part scale ({}): no ship record lines up with the blueprint ({} parts agree); scale not applied", a_why, bestVotes);
 			return;
 		}
-		const auto best = std::ranges::max_element(votes, {}, [](const auto& v) { return v.second; });
-		const Vec3 delta{ std::get<0>(best->first) / 100.0f, std::get<1>(best->first) / 100.0f, std::get<2>(best->first) / 100.0f };
 		// the live ship: its cell's references, by model
 		std::unordered_multimap<std::uint32_t, RE::TESObjectREFR*> live;
 		for (const auto r : CellReferences(_liveCell)) {
